@@ -1,6 +1,7 @@
 import { Molecule } from '../core/Molecule';
 import { Bond, BondType, BondChirality } from '../core/Bond';
 import { Vector3D } from '../core/Vector3D';
+import { Atom, StereoGroup } from '../core/Atom';
 import { periodicTable } from '../core/Element';
 import { Point2D } from '../draw/Point2D';
 import { CoordinateGenerator } from '../draw/CoordinateGenerator';
@@ -21,7 +22,8 @@ export type SelectMode = 'lasso' | 'rect' | 'circle';
 
 export type Tool =
   | { kind: 'select'; mode?: SelectMode }
-  | { kind: 'atom'; symbol: string }
+  /** `isotope`: mass number to give the atom (0 = natural); omitted leaves an existing atom's isotope alone. */
+  | { kind: 'atom'; symbol: string; isotope?: number }
   | { kind: 'text' }
   | { kind: 'bond'; type: BondOrder; style?: StereoChirality }
   | { kind: 'stereo'; chirality: StereoChirality }
@@ -46,7 +48,17 @@ export interface EditorDocument {
   version: 1;
   name: string;
   /** `label` is free text shown instead of the element symbol (e.g. NO2, COOH). */
-  atoms: Array<{ id: number; symbol: string; charge: number; x: number; y: number; label?: string }>;
+  /** `isotope` is a mass number (left out for the natural isotope mix); `stereoGroup` an enhanced-stereo group. */
+  atoms: Array<{
+    id: number;
+    symbol: string;
+    charge: number;
+    x: number;
+    y: number;
+    label?: string;
+    isotope?: number;
+    stereoGroup?: StereoGroup;
+  }>;
   bonds: Array<{ a: number; b: number; type: number; chirality: number; stereoCentre: number | null }>;
   /** Reaction arrows (optional: drawings without arrows leave it out). */
   arrows?: Array<{ id: number; kind: ArrowKind; x1: number; y1: number; x2: number; y2: number }>;
@@ -394,7 +406,7 @@ export class Editor {
         this.selectAt(p);
         return;
       case 'atom':
-        this.placeAtom(p, tool.symbol);
+        this.placeAtom(p, tool.symbol, tool.isotope);
         return;
       case 'text':
         // The text itself is typed in the UI and applied with setAtomText; a click just selects.
@@ -503,6 +515,218 @@ export class Editor {
     }
     this.selection = null;
     return true;
+  }
+
+  // ---------- atom and bond properties (context menu) ----------
+
+  /** Delete one atom with its bonds (undoable). */
+  deleteAtom(id: number): boolean {
+    if (!this.molecule.hasAtom(id)) return false;
+    this.selection = { kind: 'atom', id };
+    return this.deleteSelection();
+  }
+
+  /** Delete one bond (undoable). */
+  deleteBond(a: number, b: number): boolean {
+    if (!this.molecule.getBond(a, b)) return false;
+    this.selection = { kind: 'bond', a, b };
+    return this.deleteSelection();
+  }
+
+  /** Set an atom's formal charge (undoable). Returns false when nothing changed. */
+  setAtomCharge(id: number, charge: number): boolean {
+    const atom = this.molecule.getAtom(id);
+    if (!atom || !Number.isInteger(charge) || atom.charge === charge) return false;
+    this.checkpoint();
+    atom.charge = charge;
+    return true;
+  }
+
+  /**
+   * Set an atom's isotope by mass number, 0 for the natural isotope mix (undoable).
+   * Returns false when nothing changed or the mass number is impossible (smaller than Z).
+   */
+  setAtomIsotope(id: number, massNumber: number): boolean {
+    const atom = this.molecule.getAtom(id);
+    if (!atom) return false;
+    const mass = Number.isInteger(massNumber) && massNumber > 0 ? massNumber : 0;
+    if (atom.isotope === mass || (mass !== 0 && mass < atom.element.atomicNumber)) return false;
+    this.checkpoint();
+    atom.isotope = mass;
+    return true;
+  }
+
+  /** Set (or clear with null) an atom's enhanced-stereo group: abs, &n or or n (undoable). */
+  setAtomStereoGroup(id: number, group: StereoGroup | null): boolean {
+    const atom = this.molecule.getAtom(id);
+    if (!atom) return false;
+    const same =
+      (group === null && atom.stereoGroup === null) ||
+      (group !== null && atom.stereoGroup !== null && group.kind === atom.stereoGroup.kind && (group.kind === 'abs' || group.group === atom.stereoGroup.group));
+    if (same) return false;
+    this.checkpoint();
+    atom.setStereoGroup(group);
+    return true;
+  }
+
+  /** Highest group number used for this kind of enhanced-stereo group (0 when there is none). */
+  maxStereoGroup(kind: 'and' | 'or'): number {
+    let max = 0;
+    for (const atom of this.molecule.getAtoms()) if (atom.stereoGroup?.kind === kind) max = Math.max(max, atom.stereoGroup.group);
+    return max;
+  }
+
+  /** Change a bond's order: single, double, triple or aromatic (undoable). Wedges are kept on single bonds only. */
+  setBondOrder(a: number, b: number, type: BondType): boolean {
+    const bond = this.molecule.getBond(a, b);
+    if (!bond || bond.type === type) return false;
+    this.checkpoint();
+    bond.type = type;
+    if (type !== BondType.SINGLE) {
+      bond.chirality = BondChirality.NONE;
+      this.stereoCentres.delete(bondKey(a, b));
+    }
+    return true;
+  }
+
+  /**
+   * Set a single bond's stereo style: plain, wedge (up), hash (down) or wavy (either) (undoable).
+   * The narrow end (stereocentre) is `centre` when given, otherwise the bond's current centre, otherwise
+   * the end that looks like a stereocentre (more neighbours, and not already the wide end of a wedge).
+   */
+  setBondStereo(a: number, b: number, chirality: BondChirality, centre?: number): boolean {
+    const bond = this.molecule.getBond(a, b);
+    if (!bond || bond.type !== BondType.SINGLE) return false;
+    const key = bondKey(a, b);
+    const narrow =
+      centre === bond.atomId1 || centre === bond.atomId2 ? centre : this.stereoCentres.get(key) ?? this.likelyStereoEnd(bond);
+    if (bond.chirality === chirality && (chirality === BondChirality.NONE || this.stereoCentres.get(key) === narrow)) return false;
+    this.checkpoint();
+    bond.chirality = chirality;
+    if (chirality === BondChirality.NONE) this.stereoCentres.delete(key);
+    else this.stereoCentres.set(key, narrow);
+    return true;
+  }
+
+  /** Swap which end of a wedge, hash or wavy bond is the narrow end (undoable). */
+  flipBondStereo(a: number, b: number): boolean {
+    const bond = this.molecule.getBond(a, b);
+    if (!bond || bond.chirality === BondChirality.NONE) return false;
+    const key = bondKey(a, b);
+    const current = this.stereoCentres.get(key) ?? bond.atomId1;
+    this.checkpoint();
+    this.stereoCentres.set(key, current === bond.atomId1 ? bond.atomId2 : bond.atomId1);
+    return true;
+  }
+
+  /** The end of a single bond more likely to be the stereocentre: more neighbours, not a label, lower id on ties. */
+  private likelyStereoEnd(bond: Bond): number {
+    const score = (id: number) =>
+      this.molecule.getBondsForAtom(id).length * 2 - (this.labels.has(id) ? 10 : 0) - (this.molecule.getAtom(id)?.element.symbol === 'H' ? 10 : 0);
+    return score(bond.atomId2) > score(bond.atomId1) ? bond.atomId2 : bond.atomId1;
+  }
+
+  /** Wedge, hash and wavy bonds whose narrow end is `centre`. */
+  stereoBondsAt(centre: number): Bond[] {
+    return this.molecule
+      .getBondsForAtom(centre)
+      .filter((b) => b.chirality !== BondChirality.NONE && this.stereoCentres.get(bondKey(b.atomId1, b.atomId2)) === centre);
+  }
+
+  /**
+   * Direction from a stereocentre to a neighbour as read from the drawing: the 2D direction (unit length)
+   * plus a height of +1 (wide end of a wedge from the centre), -1 (hash) or 0 (in the plane).
+   */
+  stereoVector(centre: number, neighbour: number): [number, number, number] {
+    const c = this.positions.get(centre)!;
+    const p = this.positions.get(neighbour)!;
+    const len = Math.max(Math.hypot(p.x - c.x, p.y - c.y), 1e-9);
+    return [(p.x - c.x) / len, (p.y - c.y) / len, this.stereoHeight(centre, neighbour)];
+  }
+
+  /** Whether the bond a-b is in a ring (a and b stay connected without it). */
+  isRingBond(a: number, b: number): boolean {
+    const seen = new Set<number>([a]);
+    const queue = [a];
+    while (queue.length) {
+      const v = queue.shift()!;
+      for (const w of this.molecule.getConnectedAtoms(v)) {
+        if ((v === a && w.id === b) || seen.has(w.id)) continue;
+        if (w.id === b) return true;
+        seen.add(w.id);
+        queue.push(w.id);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Make atom `id` have the configuration `target` ('R' or 'S'), or with null take away the wedges and
+   * hashes drawn from it. `describe` reads the configuration from the drawing (see cip.ts: cipLabel).
+   * Existing wedges/hashes at the centre are inverted; with none, a wedge (or hash) is added on the
+   * best bond: not in a ring, to a neighbour that is not a stereocentre itself, with the fewest bonds.
+   * One undo step. Returns false when the drawing cannot express it (nothing is changed then).
+   */
+  setAtomConfiguration(
+    id: number,
+    target: 'R' | 'S' | null,
+    describe: (editor: Editor, atomId: number) => 'R' | 'S' | null
+  ): boolean {
+    if (!this.molecule.hasAtom(id)) return false;
+    const drawn = this.stereoBondsAt(id);
+    if (target === null) {
+      if (drawn.length === 0) return false;
+      this.checkpoint();
+      for (const bond of drawn) {
+        bond.chirality = BondChirality.NONE;
+        this.stereoCentres.delete(bondKey(bond.atomId1, bond.atomId2));
+      }
+      return true;
+    }
+    const current = describe(this, id);
+    if (current === target) return false;
+    const before = this.getDocument();
+    const undoDepth = this.undoStack.length;
+    this.checkpoint();
+    const wedges = drawn.filter((b) => b.chirality === BondChirality.WEDGE || b.chirality === BondChirality.HASH);
+    if (current !== null && wedges.length > 0) {
+      for (const bond of wedges) bond.chirality = bond.chirality === BondChirality.WEDGE ? BondChirality.HASH : BondChirality.WEDGE;
+      if (describe(this, id) === target) return true;
+    } else {
+      // A wavy bond at the centre says "unknown": it gives way to the new wedge.
+      for (const bond of drawn) {
+        if (bond.chirality !== BondChirality.EITHER) continue;
+        bond.chirality = BondChirality.NONE;
+        this.stereoCentres.delete(bondKey(bond.atomId1, bond.atomId2));
+      }
+      const candidates = this.molecule
+        .getBondsForAtom(id)
+        .filter((b) => b.type === BondType.SINGLE && b.chirality === BondChirality.NONE)
+        .map((b) => {
+          const other = b.atomId1 === id ? b.atomId2 : b.atomId1;
+          const score =
+            (this.isRingBond(b.atomId1, b.atomId2) ? 100 : 0) +
+            (this.stereoBondsAt(other).length > 0 ? 50 : 0) +
+            (this.molecule.getAtom(other)?.element.symbol === 'H' ? -20 : 0) +
+            this.molecule.getBondsForAtom(other).length;
+          return { b, score };
+        })
+        .sort((x, y) => x.score - y.score);
+      for (const { b } of candidates) {
+        const key = bondKey(b.atomId1, b.atomId2);
+        for (const style of [BondChirality.WEDGE, BondChirality.HASH]) {
+          b.chirality = style;
+          this.stereoCentres.set(key, id);
+          if (describe(this, id) === target) return true;
+        }
+        b.chirality = BondChirality.NONE;
+        this.stereoCentres.delete(key);
+      }
+    }
+    // Could not do it: put everything back and drop the undo step.
+    this.restore(before);
+    this.undoStack.length = undoDepth;
+    return false;
   }
 
   /** Atom ids of the connected piece that contains atomId (including atomId). */
@@ -793,6 +1017,7 @@ export class Editor {
       const element = periodicTable.getBySymbol(a.symbol) ? a.symbol : 'C';
       const id = this.newAtom(element, new Point2D(a.x - cx + centre.x, a.y - cy + centre.y));
       this.molecule.getAtom(id)!.charge = a.charge;
+      applyAtomExtras(this.molecule.getAtom(id)!, a);
       if (typeof a.label === 'string' && a.label.trim()) this.labels.set(id, a.label.trim());
       ids.set(a.id, id);
     }
@@ -1005,8 +1230,11 @@ export class Editor {
       atoms: this.molecule.getAtoms().filter((atom) => !keep || keep.has(atom.id)).map((atom) => {
         const p = this.positions.get(atom.id) ?? new Point2D(0, 0);
         const label = this.labels.get(atom.id);
-        const entry = { id: atom.id, symbol: atom.element.symbol, charge: atom.charge, x: p.x, y: p.y };
-        return label === undefined ? entry : { ...entry, label };
+        const entry: EditorDocument['atoms'][number] = { id: atom.id, symbol: atom.element.symbol, charge: atom.charge, x: p.x, y: p.y };
+        if (label !== undefined) entry.label = label;
+        if (atom.isotope) entry.isotope = atom.isotope;
+        if (atom.stereoGroup) entry.stereoGroup = { ...atom.stereoGroup };
+        return entry;
       }),
       bonds: this.molecule.getBonds().filter((bond) => !keep || (keep.has(bond.atomId1) && keep.has(bond.atomId2))).map((bond) => ({
         a: bond.atomId1,
@@ -1059,7 +1287,8 @@ export class Editor {
     for (const a of doc.atoms) {
       const element = periodicTable.getBySymbol(a.symbol);
       if (!element) throw new Error(`Unknown element symbol: ${a.symbol}`);
-      molecule.addAtom(element, new Vector3D(a.x, a.y, 0), a.charge, a.id);
+      const atom = molecule.addAtom(element, new Vector3D(a.x, a.y, 0), a.charge, a.id);
+      applyAtomExtras(atom, a);
       positions.set(a.id, new Point2D(a.x, a.y));
       if (typeof a.label === 'string' && a.label.trim()) labels.set(a.id, a.label.trim());
     }
@@ -1095,8 +1324,10 @@ export class Editor {
     const bonds = this.molecule.getBondsForAtom(id);
     const position = atom.position.clone();
     const charge = atom.charge;
+    const stereoGroup = atom.stereoGroup;
     this.molecule.removeAtom(id);
-    this.molecule.addAtom(element, position, charge, id);
+    // A new element keeps the charge and stereo group; an isotope belongs to the old element and is dropped.
+    this.molecule.addAtom(element, position, charge, id).stereoGroup = stereoGroup;
     for (const bond of bonds) this.molecule.addBond(bond);
   }
 
@@ -1165,19 +1396,24 @@ export class Editor {
     this.selection = arrow === undefined ? null : { kind: 'arrow', id: arrow };
   }
 
-  private placeAtom(p: Point2D, symbol: string): void {
+  private placeAtom(p: Point2D, symbol: string, isotope?: number): void {
     const hit = this.hitAtom(p);
     if (hit !== undefined) {
-      if (this.molecule.getAtom(hit)?.element.symbol !== symbol || this.labels.has(hit)) {
+      const atom = this.molecule.getAtom(hit);
+      const elementChanges = atom?.element.symbol !== symbol || this.labels.has(hit);
+      const isotopeChanges = isotope !== undefined && (elementChanges ? isotope !== 0 : atom?.isotope !== isotope);
+      if (elementChanges || isotopeChanges) {
         this.checkpoint();
         this.labels.delete(hit);
         this.setElement(hit, symbol);
+        if (isotope !== undefined) this.molecule.getAtom(hit)?.setIsotope(isotope);
       }
       this.selection = { kind: 'atom', id: hit };
       return;
     }
     this.checkpoint();
     const id = this.newAtom(symbol, p);
+    if (isotope) this.molecule.getAtom(id)?.setIsotope(isotope);
     this.selection = { kind: 'atom', id };
   }
 
@@ -1654,7 +1890,9 @@ export function describeTool(tool: Tool): string {
     case 'select':
       return tool.mode === 'rect' ? 'Rectangle select' : tool.mode === 'circle' ? 'Circle select' : 'Lasso select';
     case 'atom':
-      return `Atom ${tool.symbol}`;
+      if (tool.symbol === 'H' && tool.isotope === 2) return 'Atom D (deuterium)';
+      if (tool.symbol === 'H' && tool.isotope === 3) return 'Atom T (tritium)';
+      return tool.isotope ? `Atom ${tool.isotope}${tool.symbol}` : `Atom ${tool.symbol}`;
     case 'text':
       return 'Text';
     case 'bond':
@@ -1755,4 +1993,14 @@ function segmentsCross(a: Point2D, b: Point2D, c: Point2D, d: Point2D): boolean 
 
 function midpoint(a: Arrow): Point2D {
   return new Point2D((a.from.x + a.to.x) / 2, (a.from.y + a.to.y) / 2);
+}
+
+/** Copy a document atom's isotope and stereo group onto a model atom. */
+function applyAtomExtras(atom: Atom, a: EditorDocument['atoms'][number]): void {
+  atom.isotope = typeof a.isotope === 'number' && Number.isInteger(a.isotope) && a.isotope > 0 ? a.isotope : 0;
+  const g = a.stereoGroup;
+  atom.stereoGroup =
+    g && (g.kind === 'abs' || g.kind === 'and' || g.kind === 'or')
+      ? { kind: g.kind, group: g.kind === 'abs' ? 0 : Math.max(1, Math.floor(Number(g.group)) || 1) }
+      : null;
 }

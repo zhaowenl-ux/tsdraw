@@ -1,3 +1,4 @@
+import { StereoGroup } from '../core/Atom';
 import { BondChirality, BondType } from '../core/Bond';
 import { periodicTable } from '../core/Element';
 import { layoutOrganic } from '../draw/OrganicLayout';
@@ -55,7 +56,10 @@ export function parseMolfile(text: string, bondLength: number): ParsedDocument {
     const label = a.alias ?? (periodicTable.getBySymbol(a.symbol) ? undefined : a.symbol);
     const symbol = label !== undefined ? labelAnchorElement(label) : a.symbol;
     const entry: DocAtom = { id: i + 1, symbol, charge: a.charge, x: a.x * scale, y: -a.y * scale };
-    return label !== undefined ? { ...entry, label } : entry;
+    if (label !== undefined) entry.label = label;
+    if (a.isotope && label === undefined) entry.isotope = a.isotope;
+    if (a.stereoGroup) entry.stereoGroup = a.stereoGroup;
+    return entry;
   });
   const bonds: DocBond[] = raw.bonds.map((b) => {
     const stereo = b.type === 1 ? b.stereo : 0;
@@ -69,7 +73,7 @@ export function parseMolfile(text: string, bondLength: number): ParsedDocument {
 }
 
 interface RawMol {
-  atoms: Array<{ symbol: string; x: number; y: number; charge: number; alias?: string }>;
+  atoms: Array<{ symbol: string; x: number; y: number; charge: number; alias?: string; isotope?: number; stereoGroup?: StereoGroup }>;
   /** 0-based atom indexes; type 1/2/3/4 (aromatic); stereo in V2000 terms (1 wedge, 6 hash, 4 either). */
   bonds: Array<{ a: number; b: number; type: number; stereo: number }>;
 }
@@ -90,6 +94,10 @@ function readV2000(lines: string[], countsAt: number): RawMol {
       symbol: l.slice(31, 34).trim(),
       charge: chargeCode[parseInt(l.slice(36, 39), 10)] ?? 0,
     });
+    // Old-style isotope: mass difference from the most abundant isotope (atom block columns 35-36).
+    const dd = parseInt(l.slice(34, 36), 10);
+    const base = periodicTable.getBySymbol(atoms[i].symbol)?.getMostAbundantIsotope()?.massNumber;
+    if (dd && base) atoms[i].isotope = base + dd;
   }
   for (let i = 0; i < nBonds; i++) {
     const l = lines[countsAt + 1 + nAtoms + i] ?? '';
@@ -100,8 +108,9 @@ function readV2000(lines: string[], countsAt: number): RawMol {
       stereo: parseInt(l.slice(9, 12), 10) || 0,
     });
   }
-  // Properties: M  CHG replaces the charges of the atom block; A lines give aliases.
+  // Properties: M  CHG / M  ISO replace the charges / isotopes of the atom block; A lines give aliases.
   let chgSeen = false;
+  let isoSeen = false;
   for (let i = countsAt + 1 + nAtoms + nBonds; i < lines.length; i++) {
     const l = lines[i];
     if (l.startsWith('M  END')) break;
@@ -113,6 +122,15 @@ function readV2000(lines: string[], countsAt: number): RawMol {
         const idx = parseInt(l.slice(9 + 8 * k, 13 + 8 * k), 10) - 1;
         const val = parseInt(l.slice(13 + 8 * k, 17 + 8 * k), 10);
         if (atoms[idx]) atoms[idx].charge = val;
+      }
+    } else if (l.startsWith('M  ISO')) {
+      if (!isoSeen) atoms.forEach((a) => delete a.isotope);
+      isoSeen = true;
+      const n = parseInt(l.slice(6, 9), 10);
+      for (let k = 0; k < n; k++) {
+        const idx = parseInt(l.slice(9 + 8 * k, 13 + 8 * k), 10) - 1;
+        const val = parseInt(l.slice(13 + 8 * k, 17 + 8 * k), 10);
+        if (atoms[idx] && val > 0) atoms[idx].isotope = val;
       }
     } else if (l.startsWith('A  ')) {
       const idx = parseInt(l.slice(3, 6), 10) - 1;
@@ -144,13 +162,24 @@ function readV3000(lines: string[], countsAt: number): RawMol {
       const f = l.split(/\s+/);
       index.set(f[0], atoms.length);
       const charge = Number((l.match(/CHG=(-?\d+)/) ?? [])[1] ?? 0);
-      atoms.push({ symbol: f[1], x: parseFloat(f[2]), y: parseFloat(f[3]), charge });
+      const mass = Number((l.match(/MASS=(\d+)/) ?? [])[1] ?? 0);
+      atoms.push({ symbol: f[1], x: parseFloat(f[2]), y: parseFloat(f[3]), charge, ...(mass > 0 ? { isotope: mass } : {}) });
     } else if (block === 'BOND') {
       const f = l.split(/\s+/);
       const cfg = Number((l.match(/CFG=(\d)/) ?? [])[1] ?? 0);
       // V3000 CFG: 1 wedge, 3 hash, 2 either.
       const stereo = cfg === 1 ? 1 : cfg === 3 ? 6 : cfg === 2 ? 4 : 0;
       bonds.push({ a: index.get(f[2])!, b: index.get(f[3])!, type: Number(f[1]), stereo });
+    } else if (block === 'COLLECTION') {
+      // Enhanced stereo: MDLV30/STEABS (absolute), STERACn (racemic: "&n"), STERELn (relative: "or n").
+      const m = l.match(/^MDLV30\/STE(ABS|RAC|REL)(\d*)\s+ATOMS=\(([\d\s]+)\)/);
+      if (!m) continue;
+      const kind = m[1] === 'ABS' ? 'abs' : m[1] === 'RAC' ? 'and' : 'or';
+      const group: StereoGroup = { kind, group: kind === 'abs' ? 0 : Number(m[2]) || 1 };
+      for (const ref of m[3].trim().split(/\s+/).slice(1)) {
+        const idx = index.get(ref);
+        if (idx !== undefined) atoms[idx].stereoGroup = { ...group };
+      }
     }
   }
   return { atoms, bonds };
@@ -164,6 +193,8 @@ interface SAtom {
   symbol: string;
   aromatic: boolean;
   charge: number;
+  /** Mass number written in brackets ([13C], [2H]); absent for the natural isotope mix. */
+  isotope?: number;
   /** Hydrogens written in brackets; null for bare atoms (implicit). */
   hCount: number | null;
   chiral: '' | '@' | '@@';
@@ -197,6 +228,7 @@ export function parseSmiles(smiles: string, bondLength: number): ParsedDocument 
     name: 'pasted',
     atoms: atoms.map((a, i) => {
       const entry: DocAtom = { id: i + 1, symbol: a.label ? 'C' : a.symbol, charge: a.charge, x: 0, y: 0 };
+      if (a.isotope && !a.label) entry.isotope = a.isotope;
       return a.label ? { ...entry, label: a.label } : entry;
     }),
     bonds: bonds.map((b, i) => ({ a: b.a + 1, b: b.b + 1, type: types[i], chirality: BondChirality.NONE, stereoCentre: null })),
@@ -331,7 +363,7 @@ function readSmiles(smiles: string): { atoms: SAtom[]; bonds: SBond[] } {
       const inner = smiles.slice(i + 1, end);
       const m = inner.match(/^(\d*)(\*|[A-Z][a-z]?|[a-z]{1,2})(@{1,2}(?:TH[12]|AL[12]|SP[123]|TB\d+|OH\d+)?)?(H\d*)?([+-]+\d*)?(:\d+)?$/);
       if (!m) fail(`cannot read [${inner}]`);
-      const [, , sym, chiral, hs, chg] = m!;
+      const [, iso, sym, chiral, hs, chg] = m!;
       let atom: SAtom;
       if (sym === '*') {
         atom = { ...newAtom('C', false), label: '*' };
@@ -342,6 +374,7 @@ function readSmiles(smiles: string): { atoms: SAtom[]; bonds: SBond[] } {
         atom = newAtom(symbol, aromatic);
       }
       atom.hCount = hs ? (hs.length > 1 ? Number(hs.slice(1)) : 1) : 0;
+      if (iso && sym !== '*') atom.isotope = Number(iso);
       if (chiral === '@' || chiral === '@@') atom.chiral = chiral;
       if (chg) {
         const sign = chg[0] === '+' ? 1 : -1;

@@ -137,6 +137,22 @@ export function initSettingsPanel(opts: SettingsPanelOptions): SettingsPanel {
   refreshers.push(() => (circles.checked = settings.drawing.aromaticCircles));
   drawingRows.append(row('Aromatic circles', 'Draw aromatic rings with a circle instead of Kekulé double bonds', circles));
 
+  const stereoLabels = el('input', { type: 'checkbox', class: 'settings-switch', 'aria-label': 'Stereo labels' });
+  stereoLabels.addEventListener('change', () => {
+    settings.drawing.showStereoLabels = stereoLabels.checked;
+    changed();
+  });
+  refreshers.push(() => (stereoLabels.checked = settings.drawing.showStereoLabels));
+  drawingRows.append(row('Stereo labels', 'Show R/S (CIP) and abs / &n / or n next to stereocentres', stereoLabels));
+
+  const labelColours = el('input', { type: 'checkbox', class: 'settings-switch', 'aria-label': 'Coloured atom labels' });
+  labelColours.addEventListener('change', () => {
+    settings.drawing.colorAtomLabels = labelColours.checked;
+    changed();
+  });
+  refreshers.push(() => (labelColours.checked = settings.drawing.colorAtomLabels));
+  drawingRows.append(row('Coloured atom labels', 'Colour atom symbols by element (O red, N blue…); off: black', labelColours));
+
   const reset = el('button', { type: 'button', class: 'settings-btn' }, 'Reset to defaults');
   reset.addEventListener('click', () => {
     Object.assign(settings.drawing, DEFAULT_DRAWING);

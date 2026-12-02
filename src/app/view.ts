@@ -10,6 +10,8 @@ import { circlePolygon, moveToward } from './geometry';
 import { leadingTokenLength, reverseLabel, trailingTokenLength } from './labels';
 import { Arrow, arrowShape } from './arrows';
 import { aromaticRings, ringBondKeys } from './aromatic';
+import { cipLabels } from './cip';
+import { stereoGroupLabel } from '../core/Atom';
 
 /** Radius of the white disc behind an element label, for the 14 px default font (scales with the font size). */
 const LABEL_DISC_RADIUS = 9;
@@ -53,8 +55,9 @@ export interface SceneState {
  * Carbon atoms are drawn as bare vertices (skeletal convention).
  * Any other element, and any isolated carbon, shows its label.
  */
-function isLabelled(symbol: string, bondCount: number): boolean {
-  return symbol !== 'C' || bondCount === 0;
+function isLabelled(symbol: string, bondCount: number, charge = 0, isotope = 0): boolean {
+  // A charged or isotope-labelled carbon shows its symbol, so the charge / mass number has something to sit on.
+  return symbol !== 'C' || bondCount === 0 || charge !== 0 || isotope > 0;
 }
 
 /** Draw the whole editor state. Clears the canvas first. */
@@ -68,7 +71,10 @@ export function drawScene(state: SceneState): void {
 
   const labelled = new Set<number>();
   for (const atom of molecule.getAtoms()) {
-    if (editor.getLabel(atom.id) !== undefined || isLabelled(atom.element.symbol, molecule.getBondsForAtom(atom.id).length)) {
+    if (
+      editor.getLabel(atom.id) !== undefined ||
+      isLabelled(atom.element.symbol, molecule.getBondsForAtom(atom.id).length, atom.charge, atom.isotope)
+    ) {
       labelled.add(atom.id);
     }
   }
@@ -142,15 +148,20 @@ export function drawScene(state: SceneState): void {
     if (!labelled.has(atom.id) || text !== undefined) continue;
 
     renderer.drawCircle(pos, labelDisc, style.backgroundColor, style.backgroundColor, 0);
+    // Deuterium and tritium are written D and T rather than 2H and 3H.
+    const heavyH = atom.element.symbol === 'H' && (atom.isotope === 2 || atom.isotope === 3);
     renderer.drawAtom(
       pos,
-      atom.element.symbol,
+      heavyH ? (atom.isotope === 2 ? 'D' : 'T') : atom.element.symbol,
       atom.charge,
       labelDisc,
-      overValence ? VALENCE_ERROR_COLOR : DrawingStyle.getElementColor(atom.element.symbol)
+      overValence ? VALENCE_ERROR_COLOR : style.atomLabelColor(atom.element.symbol),
+      heavyH ? 0 : atom.isotope
     );
     if (overValence) drawValenceMark(renderer, pos, ringRadius + 3);
   }
+
+  if (style.showStereoLabels) drawStereoLabels(renderer, editor, labelled, labelDisc);
 
   // Reaction arrows.
   const hoveredArrow =
@@ -170,6 +181,102 @@ export function drawScene(state: SceneState): void {
 
   if (state.selectionShape) drawSelectionShape(renderer, state.selectionShape);
   if (cursor) drawPreview(state, cursor);
+}
+
+/** Colour of the R/S and abs / &n / or n annotations next to stereocentres. */
+const STEREO_LABEL_COLOR = '#6a3fa0';
+
+/**
+ * Stereo annotations: the CIP descriptor of each stereocentre the wedges define, "(R)" / "(S)", and the
+ * enhanced-stereo group set on an atom (abs, &1, or1). Written in the widest gap between the atom's bonds.
+ */
+function drawStereoLabels(renderer: CanvasRenderer, editor: Editor, labelled: Set<number>, labelDisc: number): void {
+  const style = renderer.getStyle();
+  const molecule = editor.getMolecule();
+  const descriptors = cipLabels(editor);
+  const size = Math.max(9, Math.round(style.chargeFontSize * 0.9));
+  for (const atom of molecule.getAtoms()) {
+    const parts: string[] = [];
+    const cip = descriptors.get(atom.id);
+    if (cip) parts.push(`(${cip})`);
+    if (atom.stereoGroup) parts.push(stereoGroupLabel(atom.stereoGroup));
+    if (parts.length === 0) continue;
+    const pos = editor.getPosition(atom.id);
+    if (!pos) continue;
+    const text = parts.join(' ');
+    const width = renderer.measureText(text, size, style.atomFontFamily, 'italic').width;
+    const at = stereoLabelSpot(editor, atom.id, labelled, labelDisc, width, size);
+    renderer.drawText(text, at, STEREO_LABEL_COLOR, size, style.atomFontFamily, 'center', 'italic');
+  }
+}
+
+/**
+ * Where to centre a stereo annotation of the given size next to an atom: of 24 directions round the
+ * atom, the one whose text box keeps furthest from the other atoms (their labels) and the bonds,
+ * preferring the widest gap between the atom's own bonds when several are clear.
+ */
+function stereoLabelSpot(editor: Editor, id: number, labelled: Set<number>, labelDisc: number, width: number, height: number): Point2D {
+  const molecule = editor.getMolecule();
+  const c = editor.getPosition(id)!;
+  const free = freeDirection(editor, id);
+  const hw = width / 2;
+  const hh = height / 2;
+  // Obstacles near the atom: other atoms (with their label disc) and points along nearby bonds.
+  const range = 3 * editor.bondLength + width;
+  const obstacles: Array<{ p: Point2D; r: number }> = [];
+  for (const a of molecule.getAtoms()) {
+    const p = editor.getPosition(a.id);
+    if (!p || a.id === id || p.distanceTo(c) > range) continue;
+    obstacles.push({ p, r: labelled.has(a.id) ? labelDisc : 1 });
+    // The mass number of an isotope sits up and to the left of the symbol.
+    if (a.isotope && labelled.has(a.id)) obstacles.push({ p: new Point2D(p.x - labelDisc * 1.1, p.y - labelDisc * 0.7), r: labelDisc * 0.6 });
+  }
+  for (const bond of molecule.getBonds()) {
+    const p = editor.getPosition(bond.atomId1);
+    const q = editor.getPosition(bond.atomId2);
+    if (!p || !q || (p.distanceTo(c) > range && q.distanceTo(c) > range)) continue;
+    for (let k = 1; k < 8; k++) obstacles.push({ p: new Point2D(p.x + ((q.x - p.x) * k) / 8, p.y + ((q.y - p.y) * k) / 8), r: 1 });
+  }
+  const own = labelled.has(id) ? labelDisc : 3;
+  let best = { score: -Infinity, at: c };
+  for (let i = 0; i < 24 * 3; i++) {
+    const t = ((i % 24) / 24) * 2 * Math.PI;
+    const step = Math.floor(i / 24); // 0: next to the atom; 1, 2: further out when crowded
+    const dx = Math.cos(t);
+    const dy = Math.sin(t);
+    const reach = own + 3 + Math.abs(dx) * hw + Math.abs(dy) * hh + step * 0.4 * editor.bondLength;
+    const at = new Point2D(c.x + dx * reach, c.y + dy * reach);
+    let clearance = Infinity;
+    for (const o of obstacles) {
+      // Distance from the obstacle to the text box, less its own radius.
+      const ex = Math.max(Math.abs(o.p.x - at.x) - hw, 0);
+      const ey = Math.max(Math.abs(o.p.y - at.y) - hh, 0);
+      clearance = Math.min(clearance, Math.hypot(ex, ey) - o.r);
+    }
+    const score = Math.min(clearance, 6) + 2 * (dx * free.x + dy * free.y) - 4 * step;
+    if (score > best.score) best = { score, at };
+  }
+  return best.at;
+}
+
+/** Unit vector from an atom into the widest gap between its bonds (straight up for a lone atom). */
+function freeDirection(editor: Editor, id: number): { x: number; y: number } {
+  const c = editor.getPosition(id)!;
+  const angles = editor
+    .getMolecule()
+    .getConnectedAtoms(id)
+    .map((n) => editor.getPosition(n.id))
+    .filter((p): p is Point2D => !!p)
+    .map((p) => Math.atan2(p.y - c.y, p.x - c.x))
+    .sort((a, b) => a - b);
+  if (angles.length === 0) return { x: 0, y: -1 };
+  let best = { gap: -1, mid: 0 };
+  for (let i = 0; i < angles.length; i++) {
+    const a = angles[i];
+    const b = i + 1 < angles.length ? angles[i + 1] : angles[0] + 2 * Math.PI;
+    if (b - a > best.gap) best = { gap: b - a, mid: (a + b) / 2 };
+  }
+  return { x: Math.cos(best.mid), y: Math.sin(best.mid) };
 }
 
 /** Draw a reaction arrow. With `alpha` < 1 it is a soft halo (selection / hover). */
@@ -430,9 +537,30 @@ function bondEndpoints(editor: Editor, bond: Bond, labelled: Set<number>, trim: 
   const b = editor.getPosition(bId);
   if (!a || !b) return null;
 
-  const start = labelled.has(aId) ? moveToward(a, b, trim) : a;
-  const end = labelled.has(bId) ? moveToward(b, a, trim) : b;
+  // The mass number may shorten the bond further, but at least half of the bond stays visible.
+  const length = a.distanceTo(b);
+  const spare = Math.max(0, length * 0.5 - (labelled.has(aId) ? trim : 0) - (labelled.has(bId) ? trim : 0));
+  const extraA = labelled.has(aId) ? Math.min(isotopeTrim(editor, aId, a, b, trim), spare) : 0;
+  const extraB = labelled.has(bId) ? Math.min(isotopeTrim(editor, bId, b, a, trim), spare - extraA) : 0;
+  const start = labelled.has(aId) ? moveToward(a, b, trim + extraA) : a;
+  const end = labelled.has(bId) ? moveToward(b, a, trim + extraB) : b;
   return [start, end];
+}
+
+/**
+ * Extra shortening of a bond arriving at an isotope-labelled atom from the left, where the mass number
+ * (13C, 2H) sits, so the bond stops short of it.
+ */
+function isotopeTrim(editor: Editor, id: number, at: Point2D, toward: Point2D, trim: number): number {
+  const atom = editor.getMolecule().getAtom(id);
+  const isotope = atom?.isotope ?? 0;
+  if (!isotope || editor.getLabel(id) !== undefined || (atom?.element.symbol === 'H' && isotope <= 3)) return 0;
+  const len = Math.hypot(toward.x - at.x, toward.y - at.y) || 1;
+  const ux = (toward.x - at.x) / len;
+  const uy = (toward.y - at.y) / len;
+  if (ux > -0.2 || uy > 0.6) return 0; // not from the left / upper left
+  // Digits are about 0.45 of the label font wide; `trim` is about 0.7 of the font size.
+  return String(isotope).length * trim * 0.5 * -ux;
 }
 
 /** Ghost lines/outlines showing what the next click would produce. */

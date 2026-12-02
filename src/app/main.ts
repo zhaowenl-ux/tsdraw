@@ -24,6 +24,7 @@ import { initNameDialog } from './namePanel';
 import { circlePolygon } from './geometry';
 import { classifyPaste, MAX_PASTE_ITEMS, needsLookup, PasteResult, resolvePaste } from './pasteResolve';
 import { ArrowKind, arrowEnd, isArrowKind } from './arrows';
+import { initContextMenu } from './contextMenu';
 
 // Version: set from the code (not the HTML), so it always shows which code the page is running.
 byIdOrNull('appVersion')?.replaceChildren(`v${APP_VERSION}`);
@@ -58,6 +59,38 @@ applyDrawingStyle(config.style, settings.drawing);
 
 const canvas = byId<HTMLCanvasElement>('drawingCanvas');
 const renderer = new CanvasRenderer(canvas, CANVAS_WIDTH, CANVAS_HEIGHT, config);
+
+/**
+ * Fit the canvas into its area with one scale for x and y (never larger than 1:1), so the drawing is not
+ * stretched or squashed whatever the window's shape, and redraw it at the screen's resolution.
+ * Drawing coordinates stay CANVAS_WIDTH × CANVAS_HEIGHT; canvasPoint maps mouse positions back to them.
+ */
+function fitCanvas(): void {
+  const area = canvas.parentElement;
+  if (!area) return;
+  const margin = 24; // CSS px of the area's background left around the canvas
+  const scale = Math.min(1, (area.clientWidth - margin) / CANVAS_WIDTH, (area.clientHeight - margin) / CANVAS_HEIGHT);
+  if (!(scale > 0)) return;
+  renderer.setDisplayScale(scale);
+  redraw();
+}
+
+/**
+ * Run `grab` with the canvas drawn at full size (1:1, times the screen resolution), so exported pictures
+ * do not depend on how small the window is; the on-screen size is restored before the browser repaints.
+ */
+function atFullResolution<T>(grab: () => T): T {
+  const shown = renderer.getDisplayScale();
+  if (shown >= 1) return grab();
+  renderer.setDisplayScale(1);
+  redraw();
+  try {
+    return grab();
+  } finally {
+    renderer.setDisplayScale(shown);
+    redraw();
+  }
+}
 const bondDrawer = new BondDrawer(config);
 const layout = new CoordinateGenerator(config);
 const editor = new Editor(config.bondLength);
@@ -183,6 +216,7 @@ const groups: Array<{ button: string; menu: string; tool: Tool }> = [
   { button: 'bondBtn', menu: 'bondMenu', tool: { kind: 'bond', type: BondType.SINGLE } },
   { button: 'ringBtn', menu: 'ringMenu', tool: { kind: 'ring', size: 6, ringKind: 'single' } },
   { button: 'aromaticBtn', menu: 'aromaticMenu', tool: { kind: 'ring', size: 6, ringKind: 'aromatic' } },
+  { button: 'hydrogenBtn', menu: 'hydrogenMenu', tool: { kind: 'atom', symbol: 'H', isotope: 0 } },
   { button: 'halogenBtn', menu: 'halogenMenu', tool: { kind: 'atom', symbol: 'Cl' } },
   { button: 'arrowBtn', menu: 'arrowMenu', tool: { kind: 'arrow', arrow: 'forward' } },
 ];
@@ -273,6 +307,8 @@ function toolFromDataset(ds: DOMStringMap): Tool | null {
   if (ds.aromatic) return { kind: 'ring', size: Number(ds.aromatic), ringKind: 'aromatic' };
   if (ds.ring) return { kind: 'ring', size: Number(ds.ring), ringKind: 'single' };
   if (ds.halogen) return { kind: 'atom', symbol: ds.halogen };
+  // Hydrogen and its isotopes: H (natural), D (2H) and T (3H).
+  if (ds.hydrogen) return { kind: 'atom', symbol: 'H', isotope: ds.hydrogen === 'D' ? 2 : ds.hydrogen === 'T' ? 3 : 0 };
   if (isArrowKind(ds.arrow)) return { kind: 'arrow', arrow: ds.arrow };
   return null;
 }
@@ -621,6 +657,10 @@ function placeDocument(doc: ParsedDocument): number[] {
 
 /** PNG (base64, no data: prefix) of the drawn structures, cropped to them with a margin. */
 function drawingPng(): string {
+  return atFullResolution(drawingPngNow);
+}
+
+function drawingPngNow(): string {
   const ids = [...editor.atomIds()];
   const source = renderer.getCanvas();
   const ratio = source.width / CANVAS_WIDTH;
@@ -984,7 +1024,7 @@ const actions: Record<string, () => void> = {
   'copy-mol': () => void copyAs('mol'),
   'copy-smiles': () => void copyAs('smiles'),
   paste: () => void pasteFromClipboard(),
-  png: () => renderer.saveAsFile('tsdraw-molecule.png'),
+  png: () => atFullResolution(() => renderer.saveAsFile('tsdraw-molecule.png')),
   undo,
   redo,
   delete: deleteSelection,
@@ -1099,6 +1139,30 @@ canvas.addEventListener('pointermove', (e) => {
 canvas.addEventListener('pointerleave', () => {
   cursor = null;
   redraw();
+});
+
+// Right-click an atom or bond: its context menu (charge, isotope, stereo / bond order, wedges).
+const contextMenu = initContextMenu({
+  editor,
+  changed: () => redraw(),
+  notice: (message) => showNotice(message),
+});
+
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const p = canvasPoint(e);
+  const atomId = editor.hitAtom(p);
+  const bond = atomId === undefined ? editor.hitBond(p) : undefined;
+  if (atomId === undefined && !bond) {
+    contextMenu.close();
+    return;
+  }
+  editor.cancelChain();
+  // Select what the menu is about, so it is clear which atom or bond it will change.
+  editor.selection = atomId !== undefined ? { kind: 'atom', id: atomId } : { kind: 'bond', a: bond!.atomId1, b: bond!.atomId2 };
+  redraw();
+  if (atomId !== undefined) contextMenu.openForAtom(atomId, e.clientX, e.clientY);
+  else contextMenu.openForBond(bond!.atomId1, bond!.atomId2, e.clientX, e.clientY);
 });
 
 // Bond tool: pressing an atom draws the new bond at once; dragging before release swings it around
@@ -1430,3 +1494,8 @@ document.addEventListener('keydown', (e) => {
 // ---------- start ----------
 
 setTool({ kind: 'bond', type: BondType.SINGLE }); // default: draw single bonds
+
+// Keep the canvas fitted when the window, the panels or the screen resolution change.
+new ResizeObserver(() => fitCanvas()).observe(canvas.parentElement!);
+window.addEventListener('resize', () => fitCanvas());
+fitCanvas();

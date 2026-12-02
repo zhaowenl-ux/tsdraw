@@ -11,6 +11,8 @@ export class CanvasRenderer extends Renderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private pixelRatio: number;
+  /** CSS pixels per drawing unit: the canvas is shown at width × displayScale (see setDisplayScale). */
+  private displayScale = 1;
   private config: DrawingConfig;
 
   constructor(
@@ -115,13 +117,31 @@ export class CanvasRenderer extends Renderer {
   resize(width: number, height: number): void {
     this.width = width;
     this.height = height;
+    this.setDisplayScale(this.displayScale);
+  }
 
-    this.canvas.width = width * this.pixelRatio;
-    this.canvas.height = height * this.pixelRatio;
-    this.canvas.style.width = `${width}px`;
-    this.canvas.style.height = `${height}px`;
+  /**
+   * Show the canvas at `scale` CSS pixels per drawing unit, the same in x and y so shapes keep their
+   * proportions, with a backing store at the screen's full resolution (devicePixelRatio) so it stays sharp.
+   * Drawing coordinates are unchanged (0..width, 0..height). The caller redraws afterwards.
+   */
+  /** Current CSS pixels per drawing unit. */
+  getDisplayScale(): number {
+    return this.displayScale;
+  }
 
-    this.ctx.scale(this.pixelRatio, this.pixelRatio);
+  setDisplayScale(scale: number): void {
+    this.displayScale = scale > 0 ? scale : 1;
+    this.pixelRatio = window.devicePixelRatio || 1;
+    const cssWidth = this.width * this.displayScale;
+    const cssHeight = this.height * this.displayScale;
+    const k = this.displayScale * this.pixelRatio;
+    this.canvas.width = Math.round(this.width * k);
+    this.canvas.height = Math.round(this.height * k);
+    this.canvas.style.width = `${cssWidth}px`;
+    this.canvas.style.height = `${cssHeight}px`;
+    // Setting canvas.width resets the context, so set the transform and style again.
+    this.ctx.setTransform(k, 0, 0, k, 0, 0);
     this.applyStyle();
   }
 

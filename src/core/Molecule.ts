@@ -225,6 +225,8 @@ export class Molecule {
     const atomIdMap: { [oldId: number]: number } = {};
     for (const [oldId, atom] of this.atoms) {
       const newAtom = cloned.addAtom(atom.element, atom.position.clone(), atom.charge);
+      newAtom.isotope = atom.isotope;
+      newAtom.stereoGroup = atom.stereoGroup ? { ...atom.stereoGroup } : null;
       atomIdMap[oldId] = newAtom.id;
     }
 

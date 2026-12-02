@@ -1,6 +1,8 @@
-export { Element, PeriodicTable } from './Element';
+export { Element, PeriodicTable, isotopesFor } from './Element';
+export type { Isotope } from './Element';
 export { Vector3D } from './Vector3D';
-export { Atom } from './Atom';
+export { Atom, stereoGroupLabel } from './Atom';
+export type { StereoGroup, StereoGroupKind } from './Atom';
 export { Bond, BondType, BondChirality, BondConformation } from './Bond';
 export { Molecule } from './Molecule';
 export { MoleculeComponent, MoleculeRole } from './MoleculeComponent';

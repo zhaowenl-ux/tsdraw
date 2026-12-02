@@ -6,7 +6,7 @@ export class DrawingStyle {
   // Atom styling
   atomColor: string = '#000000';           // Atom label color
   atomFontFamily: string = 'Arial, sans-serif';
-  atomFontSize: number = 21;               // Pixels (ACS 1996 proportions: 10 pt label : 14.4 pt bond)
+  atomFontSize: number = 14;               // Pixels (about 0.47 of a 30 px bond; ACS 1996 would be 21)
   atomFontWeight: string = 'normal';
   atomRadius: number = 20;                 // Pixels (for selection, not drawing)
 
@@ -24,16 +24,20 @@ export class DrawingStyle {
   wedgeWidth: number = 4;                  // Pixels at end (ACS: 2.0 pt bold width : 14.4 pt bond)
   hashLineSpacing: number = 3;
   /** Aromatic rings: inner circle (true) or Kekulé alternating bonds (false). Display only. */
-  aromaticCircles: boolean = false;             // Pixels between hash lines
+  aromaticCircles: boolean = false;
+  /** Label stereocentres with R/S and their enhanced-stereo group (abs, &1, or1). */
+  showStereoLabels: boolean = true;
+  /** Colour atom symbols by element (CPK); false draws them in atomColor (black). */
+  colorAtomLabels: boolean = false;
 
   // Implicit hydrogens
   showImplicitHydrogens: boolean = false;
   hydrogenColor: string = '#333333';
-  hydrogenFontSize: number = 18;
+  hydrogenFontSize: number = 12;
 
   // Formal charges
   chargeColor: string = '#CC0000';         // Red for charges
-  chargeFontSize: number = 15;
+  chargeFontSize: number = 10;
 
   // Selection and highlighting
   selectionColor: string = '#0066FF';      // Blue
@@ -111,13 +115,18 @@ export class DrawingStyle {
     });
   }
 
+  /** Colour for an atom symbol: by element when colorAtomLabels is on, otherwise atomColor. */
+  atomLabelColor(symbol: string): string {
+    return this.colorAtomLabels ? DrawingStyle.getElementColor(symbol) : this.atomColor;
+  }
+
   /**
    * Get element-specific color (CPK color scheme)
    * https://en.wikipedia.org/wiki/CPK_coloring
    */
   static getElementColor(symbol: string): string {
     const elementColors: { [key: string]: string } = {
-      'H': '#FFFFFF',  // White
+      'H': '#404040',  // Dark grey (white, as in 3D models, is invisible on the page)
       'C': '#909090',  // Gray
       'N': '#3050F8',  // Blue
       'O': '#FF0D0D',  // Red

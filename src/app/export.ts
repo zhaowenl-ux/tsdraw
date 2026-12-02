@@ -69,7 +69,10 @@ export function toMolfile(source: Editor, title = 'tsdraw'): ExportResult {
   const f = (x: number) => x.toFixed(4).padStart(10);
   const n3 = (x: number) => String(x).padStart(3);
   const lines: string[] = [title.slice(0, 80), `  tsdraw  ${molDate()}2D`, ''];
-  lines.push(`${n3(atoms.length)}${n3(bonds.length)}  0  0  0  0  0  0  0  0999 V2000`);
+  // Chiral flag 1 (absolute configuration) when stereocentres are marked "abs" and none "&n"/"or n".
+  const groups = atoms.map((a) => a.stereoGroup?.kind).filter(Boolean);
+  const chiralFlag = groups.includes('abs') && groups.every((k) => k === 'abs') ? 1 : 0;
+  lines.push(`${n3(atoms.length)}${n3(bonds.length)}  0  0${n3(chiralFlag)}  0  0  0  0  0999 V2000`);
 
   for (const a of atoms) {
     const p = ed.getPosition(a.id)!;
@@ -93,6 +96,11 @@ export function toMolfile(source: Editor, title = 'tsdraw'): ExportResult {
   for (let i = 0; i < charged.length; i += 8) {
     const chunk = charged.slice(i, i + 8);
     lines.push(`M  CHG${n3(chunk.length)}${chunk.map((a) => ` ${n3(index.get(a.id)!)} ${n3(a.charge)}`).join('')}`);
+  }
+  const isotopes = atoms.filter((a) => a.isotope > 0 && !unknown.has(a.id));
+  for (let i = 0; i < isotopes.length; i += 8) {
+    const chunk = isotopes.slice(i, i + 8);
+    lines.push(`M  ISO${n3(chunk.length)}${chunk.map((a) => ` ${n3(index.get(a.id)!)} ${n3(a.isotope)}`).join('')}`);
   }
   for (const [id, label] of unknown) {
     lines.push(`A  ${n3(index.get(id)!)}`);
@@ -209,14 +217,14 @@ export function toSmiles(source: Editor): ExportResult {
     const h = implicitHydrogens(symbol, atom.charge, sum);
     const chirality = tetrahedral(ed, v, order, h, parentOf.has(v));
     // A bare symbol when SMILES would infer the same hydrogens by itself.
-    if (ORGANIC_SUBSET.has(symbol) && atom.charge === 0 && !chirality) {
+    if (ORGANIC_SUBSET.has(symbol) && atom.charge === 0 && !atom.isotope && !chirality) {
       const smilesH = (SMILES_VALENCE[symbol].find((n) => n >= sum) ?? sum) - sum;
       if (smilesH === h) return symbol;
     }
     const hText = h === 0 ? '' : h === 1 ? 'H' : `H${h}`;
     const c = atom.charge;
     const chargeText = c === 0 ? '' : `${c > 0 ? '+' : '-'}${Math.abs(c) > 1 ? Math.abs(c) : ''}`;
-    return `[${symbol}${chirality}${hText}${chargeText}]`;
+    return `[${atom.isotope || ''}${symbol}${chirality}${hText}${chargeText}]`;
   };
 
   const write = (v: number): string => {

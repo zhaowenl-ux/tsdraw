@@ -313,14 +313,15 @@ export abstract class Renderer {
   // ===== Atom Drawing Methods =====
 
   /**
-   * Draw an atom with optional label and charge
+   * Draw an atom with optional label, charge and isotope (mass number as a superscript before the symbol)
    */
   drawAtom(
     position: Point2D,
     label: string,
     charge: number = 0,
     radius: number = this.style.atomRadius,
-    color: string = this.style.atomColor
+    color: string = this.style.atomColor,
+    isotope: number = 0
   ): void {
     // Draw selection circle (usually hidden, shown on hover/select)
     // this.drawCircle(position, radius, this.style.selectionColor, undefined, 1);
@@ -335,6 +336,19 @@ export abstract class Renderer {
         this.style.atomFontFamily,
         'center',
         this.style.atomFontWeight
+      );
+    }
+
+    // Isotope: mass number tucked against the upper left of the symbol (13C, 2H).
+    if (isotope > 0 && label) {
+      const half = this.measureText(label, this.style.atomFontSize, this.style.atomFontFamily, this.style.atomFontWeight).width / 2;
+      this.drawText(
+        String(isotope),
+        new Point2D(position.x - half - 0.5, position.y - radius + 1),
+        color,
+        this.style.chargeFontSize,
+        this.style.atomFontFamily,
+        'right'
       );
     }
 

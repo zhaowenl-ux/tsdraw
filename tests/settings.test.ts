@@ -18,7 +18,7 @@ describe('settings', () => {
     const store = new Map<string, string>();
     const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
     const s = defaultSettings();
-    s.drawing.fontSize = 18;
+    s.drawing.fontSize = 16; // not the default, so the round trip really carries it
     s.apiKeys.openai = 'sk-test';
     saveSettings(s, storage);
     expect(loadSettings(storage)).toEqual(s);

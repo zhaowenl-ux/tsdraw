@@ -22,6 +22,10 @@ export interface DrawingSettings {
   showGrid: boolean;
   /** Draw aromatic rings with an inner circle instead of alternating single/double bonds (display only). */
   aromaticCircles: boolean;
+  /** Label stereocentres with their CIP descriptor (R/S) and enhanced-stereo group (abs, &1, or1). */
+  showStereoLabels: boolean;
+  /** Colour atom symbols by element (O red, N blue, ...); off = black like the bonds of a journal figure. */
+  colorAtomLabels: boolean;
 }
 
 export interface AppSettings {
@@ -33,12 +37,13 @@ export interface AppSettings {
 /**
  * Defaults follow the ACS journal style (ChemDraw "ACS Document 1996"): bond 14.4 pt, line 0.6 pt,
  * bold/wedge 2.0 pt, double-bond gap 18% of the bond, Arial/Helvetica 10 pt. Kept in proportion to a
- * 30 px on-screen bond (x 30/14.4): line 1.25 px, wedge 4 px, label 21 px, each double line 9% off the axis.
+ * 30 px on-screen bond (x 30/14.4): line 1.25 px, wedge 4 px, each double line 9% off the axis.
+ * Labels are 14 px (about 0.47 of the bond), lighter than the ACS 21 px, by the user's choice (v0.31).
  */
 export const DEFAULT_DRAWING: DrawingSettings = {
   bondLength: 30,
   bondWidth: 1.25,
-  fontSize: 21,
+  fontSize: 14,
   fontFamily: 'Arial, sans-serif',
   fontWeight: 'normal',
   doubleSpacing: 9,
@@ -46,6 +51,8 @@ export const DEFAULT_DRAWING: DrawingSettings = {
   bondColor: '#000000',
   showGrid: false,
   aromaticCircles: false,
+  showStereoLabels: true,
+  colorAtomLabels: false,
 };
 
 export const FONT_FAMILIES: { value: string; label: string }[] = [
@@ -94,6 +101,8 @@ export function sanitize(raw: unknown): AppSettings {
   if (typeof d.bondColor === 'string' && /^#[0-9a-f]{6}$/i.test(d.bondColor)) out.drawing.bondColor = d.bondColor;
   if (typeof d.showGrid === 'boolean') out.drawing.showGrid = d.showGrid;
   if (typeof d.aromaticCircles === 'boolean') out.drawing.aromaticCircles = d.aromaticCircles;
+  if (typeof d.showStereoLabels === 'boolean') out.drawing.showStereoLabels = d.showStereoLabels;
+  if (typeof d.colorAtomLabels === 'boolean') out.drawing.colorAtomLabels = d.colorAtomLabels;
   const keys = src.apiKeys ?? {};
   for (const id of Object.keys(out.apiKeys) as ProviderId[]) {
     if (typeof keys[id] === 'string') out.apiKeys[id] = (keys[id] as string).trim();
@@ -131,6 +140,8 @@ export function applyDrawingStyle(style: DrawingStyle, d: DrawingSettings): void
   style.bondColor = d.bondColor;
   style.showGrid = d.showGrid;
   style.aromaticCircles = d.aromaticCircles;
+  style.showStereoLabels = d.showStereoLabels;
+  style.colorAtomLabels = d.colorAtomLabels;
   style.bondLength = d.bondLength;
 }
 

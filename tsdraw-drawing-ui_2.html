@@ -335,6 +335,7 @@
         #bondMenu,
         #ringMenu,
         #aromaticMenu,
+        #hydrogenMenu,
         #halogenMenu,
         #arrowMenu {
             min-width: 0;
@@ -454,8 +455,8 @@
             border-radius: 8px;
             box-shadow: 0 4px 16px rgba(0,0,0,0.1);
             cursor: crosshair;
-            max-width: 90%;
-            max-height: 90%;
+            /* Size is set from JS (fitCanvas) with one scale for both axes; never let flex shrink it. */
+            flex: none;
         }
 
         /* Ask Claude panel */
@@ -802,6 +803,96 @@
             height: 1px;
             background: var(--m-sep);
             margin: 5px -5px;
+        }
+
+        /* Right-click menu on atoms and bonds (same dark cascading style as the app menu) */
+        .context-menu {
+            --m-bg: #2b2a27;
+            --m-border: rgba(255, 255, 255, 0.09);
+            --m-text: #ecebe6;
+            --m-muted: #a8a69e;
+            --m-hover: rgba(255, 255, 255, 0.08);
+            --m-sep: rgba(255, 255, 255, 0.10);
+            position: fixed;
+            z-index: 2000;
+            display: none;
+            user-select: none;
+        }
+
+        .context-menu.active {
+            display: block;
+        }
+
+        .context-menu .menu-panel {
+            min-width: 190px;
+        }
+
+        .context-menu .menu-cat {
+            padding-left: 12px;
+        }
+
+        .context-menu .menu-cat > .submenu {
+            min-width: 200px;
+            max-height: 70vh;
+            overflow-y: auto;
+        }
+
+        .context-menu.flip .menu-cat > .submenu {
+            left: auto;
+            right: calc(100% + 1px);
+        }
+
+        .context-menu.lift .menu-cat > .submenu {
+            top: auto;
+            bottom: -6px;
+        }
+
+        .context-menu .menu-item {
+            gap: 8px;
+            padding: 6px 12px 6px 8px;
+        }
+
+        .context-menu .menu-item.disabled {
+            opacity: 0.4;
+        }
+
+        .context-menu .menu-item.disabled:hover {
+            background: transparent;
+        }
+
+        .context-check {
+            display: inline-block;
+            width: 14px;
+            text-align: center;
+            color: var(--m-text);
+        }
+
+        .context-menu-header {
+            padding: 6px 12px 4px;
+            color: var(--m-muted);
+            font-size: 12px;
+            white-space: nowrap;
+        }
+
+        .context-menu-input {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 6px 12px 6px 30px;
+            color: var(--m-text);
+            font-size: 13px;
+            white-space: nowrap;
+        }
+
+        .context-menu-input input {
+            width: 72px;
+            padding: 3px 6px;
+            border-radius: 5px;
+            border: 1px solid var(--m-border);
+            background: rgba(255, 255, 255, 0.06);
+            color: var(--m-text);
+            font: inherit;
         }
 
         /* Top-bar dropdowns (Save as, Copy) in the same dark style */
@@ -1450,6 +1541,19 @@
                     <button class="template-btn" id="nitrogenBtn" title="Nitrogen">
                         <span>N</span>
                     </button>
+                </div>
+
+                <!-- 8b. Hydrogen and its isotopes (D, T) -->
+                <div class="template-group" style="position: relative;">
+                    <button class="template-btn" id="hydrogenBtn" title="Hydrogen (hold for deuterium D and tritium T)">
+                        <span>H</span>
+                        <span class="expand-indicator">▼</span>
+                    </button>
+                    <div class="expanded-menu" id="hydrogenMenu">
+                        <div class="expanded-menu-item element-item" data-hydrogen="H" title="Hydrogen" aria-label="Hydrogen">H</div>
+                        <div class="expanded-menu-item element-item" data-hydrogen="D" title="Deuterium (²H)" aria-label="Deuterium">D</div>
+                        <div class="expanded-menu-item element-item" data-hydrogen="T" title="Tritium (³H)" aria-label="Tritium">T</div>
+                    </div>
                 </div>
 
                 <!-- 9. Halogens -->

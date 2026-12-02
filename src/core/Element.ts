@@ -1,3 +1,25 @@
+import { ISOTOPE_DATA } from './isotopes';
+
+/** One isotope of an element. */
+export interface Isotope {
+  /** Mass number A (protons + neutrons), e.g. 13 for carbon-13. */
+  readonly massNumber: number;
+  /** Exact isotopic mass in unified atomic mass units (u). */
+  readonly mass: number;
+  /** Natural abundance in percent; 0 for isotopes that do not occur naturally (3H, 14C, 18F...). */
+  readonly abundance: number;
+}
+
+/** Parse the isotope list of an element from ISOTOPE_DATA ("massNumber:mass[:abundance] ..."). */
+export function isotopesFor(symbol: string): Isotope[] {
+  const text = ISOTOPE_DATA[symbol];
+  if (!text) return [];
+  return text.split(/\s+/).map((item) => {
+    const [a, m, ab] = item.split(':');
+    return { massNumber: Number(a), mass: Number(m), abundance: ab ? Number(ab) : 0 };
+  });
+}
+
 /**
  * Represents a chemical element with its properties
  */
@@ -8,6 +30,8 @@ export class Element {
   readonly atomicWeight: number;
   readonly potentialBonds: number[]; // typical valences/bond counts
   readonly potentialCharges: number[]; // possible oxidation states
+  /** Known isotopes, by increasing mass number (natural ones, long-lived and common labelling ones). */
+  readonly isotopes: Isotope[];
 
   constructor(
     atomicNumber: number,
@@ -15,7 +39,8 @@ export class Element {
     name: string,
     atomicWeight: number,
     potentialBonds: number[],
-    potentialCharges: number[]
+    potentialCharges: number[],
+    isotopes: Isotope[] = isotopesFor(symbol)
   ) {
     this.atomicNumber = atomicNumber;
     this.symbol = symbol;
@@ -23,6 +48,24 @@ export class Element {
     this.atomicWeight = atomicWeight;
     this.potentialBonds = potentialBonds;
     this.potentialCharges = potentialCharges;
+    this.isotopes = isotopes;
+  }
+
+  /** The isotope with this mass number, if it is in the list. */
+  getIsotope(massNumber: number): Isotope | undefined {
+    return this.isotopes.find((i) => i.massNumber === massNumber);
+  }
+
+  /** The most abundant natural isotope (for elements with none, the first listed). */
+  getMostAbundantIsotope(): Isotope | undefined {
+    let best: Isotope | undefined;
+    for (const i of this.isotopes) if (!best || i.abundance > best.abundance) best = i;
+    return best;
+  }
+
+  /** Whether the mass number is in this element's isotope list. */
+  isKnownIsotope(massNumber: number): boolean {
+    return this.getIsotope(massNumber) !== undefined;
   }
 
   /**
