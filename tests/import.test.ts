@@ -4,6 +4,7 @@ import { toMolfile, toSmiles } from '../src/app/export';
 import { parseMolecule, parseMolfile, parseSmiles } from '../src/app/import';
 import { Point2D } from '../src/draw/Point2D';
 import { BondType } from '../src/core/Bond';
+import { smallRings } from '../src/draw/OrganicLayout';
 
 /*
  * Paste was also checked against RDKit on 63 molecules (stereocentres, E/Z, tautomers like
@@ -48,6 +49,29 @@ describe('paste SMILES', () => {
       const q = at.get(b.b)!;
       expect(Math.hypot(p.x - q.x, p.y - q.y) / 30).toBeGreaterThan(0.9);
       expect(Math.hypot(p.x - q.x, p.y - q.y) / 30).toBeLessThan(1.1);
+    }
+  });
+
+  it('draws side groups outside six-membered rings', () => {
+    const smiles = {
+      cholesterol: 'CC(C)CCC[C@@H](C)[C@H]1CC[C@H]2[C@@H]3CC=C4C[C@@H](O)CC[C@]4(C)[C@H]3CC[C@]12C',
+      decabromodiphenylEther: 'Brc1c(Br)c(Br)c(Oc2c(Br)c(Br)c(Br)c(Br)c2Br)c(Br)c1Br',
+    };
+    for (const [name, text] of Object.entries(smiles)) {
+      const doc = parseSmiles(text, 30);
+      const at = new Map(doc.atoms.map((a) => [a.id, a]));
+      const adjacency = new Map<number, number[]>(doc.atoms.map((a) => [a.id, []]));
+      for (const b of doc.bonds) {
+        adjacency.get(b.a)!.push(b.b);
+        adjacency.get(b.b)!.push(b.a);
+      }
+      for (const ring of smallRings(adjacency).filter((r) => r.length === 6)) {
+        const cx = ring.reduce((sum, id) => sum + at.get(id)!.x, 0) / 6;
+        const cy = ring.reduce((sum, id) => sum + at.get(id)!.y, 0) / 6;
+        // The inner radius of a regular hexagon with 30 px sides is 26 px.
+        const inside = doc.atoms.filter((a) => !ring.includes(a.id) && Math.hypot(a.x - cx, a.y - cy) < 20);
+        expect(inside.map((a) => `${name} ${a.symbol}${a.id}`)).toEqual([]);
+      }
     }
   });
 
