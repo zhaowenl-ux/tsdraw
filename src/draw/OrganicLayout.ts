@@ -1,6 +1,9 @@
 import { Molecule } from '../core/Molecule';
 import { BondType } from '../core/Bond';
 import { Point2D } from './Point2D';
+import {
+  CisTrans, RingDrawing, RingSystem, crosses, findLargeRings, insidePolygon, largeRingSystems, layoutLargeRings,
+} from './LargeRingLayout';
 
 /**
  * Skeletal 2D layout for organic molecules.
@@ -8,6 +11,7 @@ import { Point2D } from './Point2D';
  * 1. Rings. Small rings (up to MAX_RING_SIZE atoms) are found and drawn as regular polygons
  *    of bond-length sides. The first ring is placed at the origin of its component, and each
  *    further ring is fused onto a bond it shares with placed atoms, or attached at one atom.
+ *    A ring system with a larger ring in it is drawn as a whole by LargeRingLayout.ts.
  * 2. Chains. Remaining atoms are placed breadth-first. Each new atom sits one bond length
  *    from its parent, in the free direction that avoids overlaps and keeps the bonds spread.
  * 3. Relaxation. Gradient descent on a small energy: bonds want the bond length, angles want
@@ -68,13 +72,13 @@ function centroid(ids: number[], placed: Map<number, Point2D>): Point2D {
  * `cisTrans` lists double bonds whose cis/trans arrangement is known from elsewhere (e.g. / and \ in a
  * SMILES): substituent `onA` of atom `a` and `onB` of atom `b` end up on the same side when `cis`.
  * `reference` holds the positions as currently drawn (e.g. before a clean up). When given, every
- * double bond outside a ring keeps its drawn cis/trans (Z/E) arrangement.
+ * double bond outside a small ring keeps its drawn cis/trans (Z/E) arrangement.
  */
 export function layoutOrganic(
   molecule: Molecule,
   bondLength: number,
   reference?: Map<number, Point2D>,
-  cisTrans: Array<{ a: number; b: number; onA: number; onB: number; cis: boolean }> = []
+  cisTrans: CisTrans[] = []
 ): Map<number, Point2D> {
   const placed = new Map<number, Point2D>();
   const atoms = molecule.getAtoms();
@@ -103,7 +107,29 @@ export function layoutOrganic(
   const chainAtoms = acyclicAtoms(adjacency);
 
   const rings = selectRings(findCycles(adjacency));
+  const geometry = [
+    ...(reference
+      ? doubleBondGeometry(
+          bonds.filter((b) => b.type === BondType.DOUBLE).map((b) => [b.atomId1, b.atomId2] as [number, number]),
+          adjacency,
+          reference
+        )
+      : []),
+    ...cisTrans,
+  ];
+  const systems: DrawnSystem[] = [];
+  const largeRings = findLargeRings(adjacency, rings, chainAtoms, MAX_RING_SIZE);
+  for (const system of largeRingSystems(rings, largeRings)) {
+    const drawn = layoutLargeRings(system, adjacency, bondLength, linearAtoms, geometry, (joined) =>
+      drawSmallRings(joined, adjacency, linearAtoms, bondLength)
+    );
+    if (drawn) systems.push({ ...system, drawn });
+  }
+  const systemOf = new Map<number, DrawnSystem>();
+  for (const system of systems) for (const id of system.atoms) systemOf.set(id, system);
 
+  /** Places kept for the first atoms of side groups on large rings. */
+  const sides = new Map<number, Point2D>();
   let originX = 0;
   for (const atom of atoms) {
     if (placed.has(atom.id)) continue;
@@ -113,27 +139,32 @@ export function layoutOrganic(
 
     const componentRings = rings.filter((ring) => inComponent.has(ring[0]));
     const usedRings = new Set<number[]>();
-    placeRings(componentRings, bondLength, originX, placed, members, usedRings);
+    const main = systems.find((system) => inComponent.has(system.large[0][0]));
+    if (main) {
+      const left = Math.min(...[...main.drawn.atoms.values()].map((p) => p.x));
+      placeSystem(main, (p) => new Point2D(p.x - left + originX, p.y), placed, members, sides);
+      main.small.forEach((ring) => usedRings.add(ring));
+    } else {
+      placeRings(componentRings, bondLength, originX, placed, members, usedRings);
+    }
     if (members.length === 0) {
       placed.set(atom.id, new Point2D(originX, 0));
       members.push(atom.id);
     }
-    placeBreadthFirst(members, adjacency, placed, bondLength, linearAtoms, chainAtoms, componentRings, usedRings);
+    placeBreadthFirst(members, adjacency, placed, bondLength, linearAtoms, chainAtoms, componentRings, usedRings, systemOf, sides);
     originX = maxX(placed) + 2 * bondLength;
   }
 
-  const geometry = reference
-    ? doubleBondGeometry(
-        bonds.filter((b) => b.type === BondType.DOUBLE).map((b) => [b.atomId1, b.atomId2] as [number, number]),
-        adjacency,
-        reference
-      )
-    : [];
-  for (const c of cisTrans) {
-    const bSide = sideAcross(c.a, c.b, adjacency);
-    if (bSide) geometry.push({ ...c, bSide });
+  const flippable: DoubleBondGeometry[] = [];
+  for (const g of geometry) {
+    const bSide = sideAcross(g.a, g.b, adjacency);
+    if (bSide) flippable.push({ ...g, bSide });
   }
-  keepDoubleBondGeometry(geometry, placed);
+  keepDoubleBondGeometry(flippable, placed);
+  const doubleBonds = bonds.filter((b) => b.type === BondType.DOUBLE).map((b) => edgeKey(b.atomId1, b.atomId2));
+  for (const system of systems) {
+    untangleSideGroups(system, adjacency, placed, bondLength, rings, new Set(doubleBonds));
+  }
 
   relax(
     bonds.map((b) => [b.atomId1, b.atomId2] as [number, number]),
@@ -141,22 +172,18 @@ export function layoutOrganic(
     linearAtoms,
     placed,
     bondLength,
-    chainAtoms
+    chainAtoms,
+    systemOf
   );
   // The relaxation only nudges atoms, but check again so a double bond can never come out flipped.
-  keepDoubleBondGeometry(geometry, placed);
+  keepDoubleBondGeometry(flippable, placed);
   return placed;
 }
 
 // ---------- cis/trans (Z/E) of double bonds ----------
 
-/** A drawn double bond a=b, one substituent on each end, whether they were drawn on the same side, and b's side of the molecule. */
-interface DoubleBondGeometry {
-  a: number;
-  b: number;
-  onA: number;
-  onB: number;
-  cis: boolean;
+/** A double bond outside rings, whether its two substituents belong on the same side, and b's side of the molecule. */
+interface DoubleBondGeometry extends CisTrans {
   /** Atoms reached from b without crossing the double bond (b included). */
   bSide: number[];
 }
@@ -170,29 +197,26 @@ function sideOf(a: Point2D, b: Point2D, p: Point2D): number {
 }
 
 /**
- * Record the drawn cis/trans arrangement of each double bond that is not in a ring and has a
- * substituent on both ends. Double bonds drawn straight (no defined arrangement) are skipped.
+ * Record the drawn cis/trans arrangement of each double bond that has a substituent on both ends.
+ * Double bonds drawn straight (no defined arrangement) are skipped.
  */
 function doubleBondGeometry(
   doubles: Array<[number, number]>,
   adjacency: Map<number, number[]>,
   reference: Map<number, Point2D>
-): DoubleBondGeometry[] {
-  const result: DoubleBondGeometry[] = [];
+): CisTrans[] {
+  const result: CisTrans[] = [];
   for (const [a, b] of doubles) {
     const onA = (adjacency.get(a) ?? []).find((id) => id !== b);
     const onB = (adjacency.get(b) ?? []).find((id) => id !== a);
     if (onA === undefined || onB === undefined) continue;
-
-    const bSide = sideAcross(a, b, adjacency);
-    if (!bSide) continue;
 
     const [pa, pb, pA, pB] = [a, b, onA, onB].map((id) => reference.get(id));
     if (!pa || !pb || !pA || !pB) continue;
     const sA = sideOf(pa, pb, pA);
     const sB = sideOf(pa, pb, pB);
     if (sA === 0 || sB === 0) continue;
-    result.push({ a, b, onA, onB, cis: sA === sB, bSide });
+    result.push({ a, b, onA, onB, cis: sA === sB });
   }
   return result;
 }
@@ -508,6 +532,211 @@ function attachRingAtAtom(
   }
 }
 
+/** A ring system with a large ring, drawn around its own origin. */
+interface DrawnSystem extends RingSystem {
+  drawn: RingDrawing;
+}
+
+/** Joined small rings on their own: polygons, then any atom those leave out, relaxed if they do not fit. */
+function drawSmallRings(
+  rings: number[][],
+  adjacency: Map<number, number[]>,
+  linearAtoms: Set<number>,
+  bondLength: number
+): Map<number, Point2D> {
+  const atoms = new Set(rings.flat());
+  const inside = new Map([...atoms].map((id) => [id, (adjacency.get(id) ?? []).filter((n) => atoms.has(n))]));
+  const placed = new Map<number, Point2D>();
+  const members: number[] = [];
+  placeRings(rings, bondLength, 0, placed, members);
+  placeBreadthFirst(members, inside, placed, bondLength);
+  const pairs = [...inside].flatMap(([a, near]) => near.filter((b) => b > a).map((b) => [a, b] as [number, number]));
+  const uneven = pairs.some(([a, b]) => Math.abs(placed.get(a)!.distanceTo(placed.get(b)!) / bondLength - 1) > 0.05);
+  const points = [...placed.values()];
+  const crowded = points.some((p, i) => points.slice(i + 1).some((q) => p.distanceTo(q) < COLLISION_RADIUS * bondLength));
+  if (uneven || crowded) relax(pairs, inside, linearAtoms, placed, bondLength);
+  return placed;
+}
+
+/**
+ * Attach a drawn ring system at atom `id`, already placed next to `parent`. Of the two mirror images and
+ * the free directions around the parent, take the one with fewest clashes and crossings.
+ */
+function attachSystem(
+  system: DrawnSystem,
+  parent: number,
+  id: number,
+  adjacency: Map<number, number[]>,
+  bondLength: number,
+  placed: Map<number, Point2D>,
+  members: number[],
+  sides: Map<number, Point2D>
+): void {
+  const origin = placed.get(parent)!;
+  const local = system.drawn.atoms.get(id)!;
+  const way = directionOf(local, system.drawn.sides.get(parent) ?? new Point2D(local.x, local.y - 1));
+  const first = directionOf(origin, placed.get(id)!);
+  const others = (adjacency.get(parent) ?? [])
+    .filter((n) => n !== id && placed.has(n))
+    .map((n) => directionOf(origin, placed.get(n)!));
+  const drawnBonds = members.flatMap((a) =>
+    (adjacency.get(a) ?? []).filter((b) => b > a && b !== id && a !== id && placed.has(b)).map((b) => [placed.get(a)!, placed.get(b)!])
+  );
+  const systemBonds = [...system.atoms].flatMap((a) =>
+    (adjacency.get(a) ?? []).filter((b) => b > a && system.atoms.has(b)).map((b) => [a, b])
+  );
+
+  let best = (p: Point2D): Point2D => p;
+  let bestScore = Infinity;
+  for (let step = 0; step < Math.round(TWO_PI / DIRECTION_STEP); step++) {
+    const angle = first + step * DIRECTION_STEP;
+    const spread = Math.min(Math.PI, ...others.map((t) => angularDistance(angle, t)));
+    if (step > 0 && spread < Math.PI / 2) continue;
+    const at = new Point2D(origin.x + bondLength * Math.cos(angle), origin.y + bondLength * Math.sin(angle));
+    for (const mirror of [1, -1]) {
+      const turn = angle + Math.PI - mirror * way;
+      const [c, s] = [Math.cos(turn), Math.sin(turn)];
+      const move = (p: Point2D): Point2D => {
+        const dx = p.x - local.x;
+        const dy = mirror * (p.y - local.y);
+        return new Point2D(at.x + dx * c - dy * s, at.y + dx * s + dy * c);
+      };
+      const points = new Map([...system.drawn.atoms].map(([atom, p]) => [atom, move(p)]));
+      let score = angularDistance(angle, first) * 0.5 + Math.max(0, (2 * Math.PI) / 3 - spread);
+      for (const [other, q] of placed) {
+        if (other === parent || other === id) continue;
+        for (const p of points.values()) if (p.distanceTo(q) < REPULSION_RADIUS * bondLength) score += 2;
+      }
+      for (const [a, b] of systemBonds) {
+        for (const [from, to] of drawnBonds) if (crosses(points.get(a)!, points.get(b)!, from, to)) score += 5;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = move;
+      }
+    }
+  }
+  placeSystem(system, best, placed, members, sides);
+}
+
+/** Place a drawn ring system, moved as a whole, and note where its side groups go. */
+function placeSystem(
+  system: DrawnSystem,
+  move: (p: Point2D) => Point2D,
+  placed: Map<number, Point2D>,
+  members: number[],
+  sides: Map<number, Point2D>
+): void {
+  for (const [id, p] of system.drawn.atoms) {
+    if (!placed.has(id)) members.push(id);
+    placed.set(id, move(p));
+  }
+  for (const [id, p] of system.drawn.sides) sides.set(id, move(p));
+}
+
+const UNTANGLE_ROUNDS = 6;
+
+/**
+ * Side groups are placed one atom at a time and can run into each other. Turn whole branches around the
+ * bond that holds them, by mirroring or by a small angle, as long as that removes clashes and crossings.
+ */
+function untangleSideGroups(
+  system: DrawnSystem,
+  adjacency: Map<number, number[]>,
+  placed: Map<number, Point2D>,
+  bondLength: number,
+  rings: number[][],
+  doubleBonds: Set<string>
+): void {
+  // Bonds that hold a branch, from the ring outwards.
+  const branches: Array<{ a: number; b: number; atoms: Set<number> }> = [];
+  const seen = new Set(system.atoms);
+  const queue = [...system.atoms];
+  for (let i = 0; i < queue.length; i++) {
+    for (const next of adjacency.get(queue[i]) ?? []) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+      const side = sideAcross(queue[i], next, adjacency);
+      // Turning what hangs on a double bond would swap cis and trans.
+      if (side && !doubleBonds.has(edgeKey(queue[i], next))) branches.push({ a: queue[i], b: next, atoms: new Set(side) });
+    }
+  }
+  const bonds = queue.flatMap((a) => (adjacency.get(a) ?? []).filter((b) => b > a).map((b) => [a, b]));
+  const ringsHere = rings.filter((ring) => seen.has(ring[0]));
+
+  /** Clashes, crossings and groups inside rings between a branch at these positions and everything else. */
+  const conflicts = (branch: (typeof branches)[0], at: Map<number, Point2D>): number => {
+    const moving = (id: number) => branch.atoms.has(id);
+    const p = (id: number) => at.get(id) ?? placed.get(id)!;
+    const own = bonds.filter(([a, b]) => moving(a) || moving(b));
+    const rest = bonds.filter(([a, b]) => !moving(a) && !moving(b));
+    let score = 0;
+    for (const [a, b] of own) {
+      for (const [c, d] of rest) {
+        if (a !== c && a !== d && b !== c && b !== d && crosses(p(a), p(b), p(c), p(d))) score += 3;
+      }
+    }
+    for (const id of branch.atoms) {
+      for (const other of queue) {
+        if (moving(other) || other === branch.a) continue;
+        const d = p(id).distanceTo(p(other)) / bondLength;
+        if (d < REPULSION_RADIUS) score += d < COLLISION_RADIUS ? 2 : 0.5;
+      }
+    }
+    for (const ring of ringsHere) {
+      const outline = ring.map(p);
+      const inRing = moving(ring[0]);
+      for (const id of inRing ? queue.filter((other) => !moving(other)) : branch.atoms) {
+        if (!ring.includes(id) && insidePolygon(p(id).x, p(id).y, outline)) score += 2;
+      }
+    }
+    // Bonds squeezed together on the atom that holds the branch.
+    const pa = placed.get(branch.a)!;
+    for (const other of adjacency.get(branch.a) ?? []) {
+      if (other === branch.b) continue;
+      const gap = angularDistance(directionOf(pa, p(branch.b)), directionOf(pa, placed.get(other)!));
+      score += 4 * Math.max(0, Math.PI / 2 - gap);
+    }
+    return score;
+  };
+
+  for (let round = 0; round < UNTANGLE_ROUNDS; round++) {
+    let improved = false;
+    for (const branch of branches) {
+      const pa = placed.get(branch.a)!;
+      const axis = directionOf(pa, placed.get(branch.b)!);
+      let bestScore = conflicts(branch, new Map());
+      if (bestScore < 0.5) continue;
+      let best: Map<number, Point2D> | null = null;
+      // Turning a branch on a double-bonded atom could change cis into trans; mirroring it cannot.
+      const onDouble = (adjacency.get(branch.a) ?? []).some((n) => doubleBonds.has(edgeKey(branch.a, n)));
+      const turns = onDouble ? [0] : [0, 1, -1, 2, -2, 3, -3, 4, -4].map((k) => k * DIRECTION_STEP);
+      for (const turn of turns) {
+        for (const mirror of [1, -1]) {
+          if (turn === 0 && mirror === 1) continue;
+          const at = new Map<number, Point2D>();
+          for (const id of branch.atoms) {
+            const q = placed.get(id)!;
+            const r = pa.distanceTo(q);
+            const angle = axis + turn + mirror * (directionOf(pa, q) - axis);
+            at.set(id, new Point2D(pa.x + r * Math.cos(angle), pa.y + r * Math.sin(angle)));
+          }
+          const score = conflicts(branch, at) + 0.2 * Math.abs(turn);
+          if (score < bestScore - 0.1) {
+            bestScore = score;
+            best = at;
+          }
+        }
+      }
+      if (!best) continue;
+      best.forEach((p, id) => placed.set(id, p));
+      improved = true;
+    }
+    if (!improved) break;
+  }
+}
+
 // ---------- chains ----------
 
 /**
@@ -522,11 +751,14 @@ function placeBreadthFirst(
   linearAtoms: Set<number> = new Set(),
   chainAtoms: Set<number> = new Set(),
   rings: number[][] = [],
-  usedRings: Set<number[]> = new Set()
+  usedRings: Set<number[]> = new Set(),
+  systemOf: Map<number, DrawnSystem> = new Map(),
+  sides: Map<number, Point2D> = new Map()
 ): void {
   const queue = [...members];
   const ringsOf = new Map<number, number[][]>();
   for (const ring of rings) for (const id of ring) (ringsOf.get(id) ?? ringsOf.set(id, []).get(id)!).push(ring);
+  const allRings = [...rings, ...[...new Set(systemOf.values())].flatMap((system) => system.large)];
   while (queue.length > 0) {
     const atomId = queue.shift()!;
     const origin = placed.get(atomId)!;
@@ -546,7 +778,10 @@ function placeBreadthFirst(
 
     for (const id of fresh) {
       if (placed.has(id)) continue;
-      const angle = bestDirection(atomId, origin, taken, ideal, placed, members, bondLength, exact, rings);
+      const kept = systemOf.has(atomId) ? sides.get(id) : undefined;
+      const angle = kept
+        ? directionOf(origin, kept)
+        : bestDirection(atomId, origin, taken, ideal, placed, members, bondLength, exact, allRings);
       placed.set(
         id,
         new Point2D(origin.x + bondLength * Math.cos(angle), origin.y + bondLength * Math.sin(angle))
@@ -557,16 +792,45 @@ function placeBreadthFirst(
 
       // A bond into a ring that is not drawn yet (rings joined by a chain or a single bond): draw that
       // ring, and every ring fused to it, as regular polygons now, rather than atom by atom.
+      const system = systemOf.get(id);
+      if (system) {
+        const before = members.length;
+        attachSystem(system, atomId, id, adjacency, bondLength, placed, members, sides);
+        system.small.forEach((r) => usedRings.add(r));
+        queue.push(...members.slice(before));
+        continue;
+      }
       const ring = (ringsOf.get(id) ?? []).find((r) => !usedRings.has(r) && r.every((x) => x === id || !placed.has(x)));
       if (ring) {
         const before = members.length;
         attachRingAtAtom(ring, id, bondLength, placed, members, angle);
         usedRings.add(ring);
-        growRingSystems(rings, usedRings, bondLength, placed, members);
+        // Beside a large ring, rings fused to this one grow away from it, not from the middle of the molecule:
+        // the middle can lie past the far side and fold them over each other.
+        const ringAtoms = systemOf.size > 0 ? members.splice(before) : members;
+        growRingSystems(rings, usedRings, bondLength, placed, ringAtoms);
+        if (ringAtoms !== members) members.push(...ringAtoms);
         queue.push(...members.slice(before));
       }
     }
   }
+}
+
+/** Number of placed atoms, other than the parent, too close to a new atom in this direction. */
+function clashesAt(
+  parent: number,
+  origin: Point2D,
+  angle: number,
+  placed: Map<number, Point2D>,
+  bondLength: number
+): number {
+  const x = origin.x + bondLength * Math.cos(angle);
+  const y = origin.y + bondLength * Math.sin(angle);
+  let clashes = 0;
+  for (const [id, q] of placed) {
+    if (id !== parent && Math.hypot(x - q.x, y - q.y) < COLLISION_RADIUS * bondLength) clashes += 1;
+  }
+  return clashes;
 }
 
 /** Direction for a new bond from `origin` that avoids clashes and keeps the ideal spread. */
@@ -596,13 +860,7 @@ function bestDirection(
     const x = origin.x + bondLength * Math.cos(angle);
     const y = origin.y + bondLength * Math.sin(angle);
 
-    let clashes = 0;
-    for (const [id, q] of placed) {
-      if (id === atomId) continue;
-      const d = Math.hypot(x - q.x, y - q.y);
-      if (d < COLLISION_RADIUS * bondLength) clashes += 1;
-    }
-
+    let clashes = clashesAt(atomId, origin, angle, placed, bondLength);
     // The middle of a six-membered ring is a full bond length from its atoms, so the clash test alone sees it as free.
     if (drawnRings.some((ring) => insidePolygon(x, y, ring))) clashes += INSIDE_RING_COST;
 
@@ -620,17 +878,6 @@ function bestDirection(
   return best;
 }
 
-/** Whether (x, y) lies inside the polygon (even-odd rule). */
-function insidePolygon(x: number, y: number, polygon: Point2D[]): boolean {
-  let inside = false;
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const a = polygon[i];
-    const b = polygon[j];
-    if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
-  }
-  return inside;
-}
-
 // ---------- relaxation ----------
 
 /** Gradient descent on bond length, bond angle and non-bonded repulsion terms. Updates `placed` in place. */
@@ -640,7 +887,8 @@ function relax(
   linearAtoms: Set<number>,
   placed: Map<number, Point2D>,
   bondLength: number,
-  chainAtoms: Set<number> = new Set()
+  chainAtoms: Set<number> = new Set(),
+  systemOf: Map<number, DrawnSystem> = new Map()
 ): void {
   const ids = [...placed.keys()];
   const n = ids.length;
@@ -685,6 +933,18 @@ function relax(
     y[j] += (ux / len) * 0.2 * bondLength;
   }
 
+  // Large rings are drawn already: keep the angles they have, so they stay open.
+  const angleAt = (j: number, i: number, k: number): number => {
+    const system = systemOf.get(ids[j]);
+    if (!system) return idealAngle[j];
+    const now = (a: number, b: number) =>
+      angularDistance(Math.atan2(y[a] - y[j], x[a] - x[j]), Math.atan2(y[b] - y[j], x[b] - x[j]));
+    const inRing = neighbourIdx[j].filter((n) => system.atoms.has(ids[n]));
+    if (neighbourIdx[j].length !== 3 || inRing.length !== 2 || (inRing.includes(i) && inRing.includes(k))) return now(i, k);
+    return Math.PI - now(inRing[0], inRing[1]) / 2;
+  };
+  const idealPairs = neighbourIdx.map((nb, j) => nb.map((i) => nb.map((k) => (i === k ? 0 : angleAt(j, i, k)))));
+
   const L = bondLength;
   const kAngle = 0.5 * L * L;
   const repelDistance = REPULSION_RADIUS * L;
@@ -724,7 +984,7 @@ function relax(
           const c = Math.min(1, Math.max(-1, (ux * vx + uy * vy) / (lu * lv)));
           const s = Math.max(Math.sqrt(1 - c * c), 1e-4);
           const theta = Math.acos(c);
-          const dEdc = (2 * kAngle * (theta - idealAngle[j])) * (-1 / s);
+          const dEdc = (2 * kAngle * (theta - idealPairs[j][a][b])) * (-1 / s);
 
           const dcux = vx / (lu * lv) - (c * ux) / (lu * lu);
           const dcuy = vy / (lu * lv) - (c * uy) / (lu * lu);
