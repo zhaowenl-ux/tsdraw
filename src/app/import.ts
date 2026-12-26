@@ -347,7 +347,9 @@ function readSmiles(smiles: string): { atoms: SAtom[]; bonds: SBond[] } {
       const open = rings.get(digit);
       if (open) {
         const order = bondOrder(open.atom, previous, pendingOrder ?? open.order);
-        bonds.push({ a: open.atom, b: previous, order, dir: '' });
+        // '/' written where the ring closes is seen from this end of the bond, so it is turned round.
+        const dir = open.dir || (pendingDir === '/' ? '\\' : pendingDir === '\\' ? '/' : '');
+        bonds.push({ a: open.atom, b: previous, order, dir });
         atoms[open.atom].order[open.slot] = previous;
         atoms[previous].order.push(open.atom);
         rings.delete(digit);

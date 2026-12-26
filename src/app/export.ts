@@ -242,7 +242,8 @@ export function toSmiles(source: Editor): ExportResult {
       if (c.open !== v) continue;
       const d = takeDigit();
       openDigit.set(bondKey(c.open, c.close), d);
-      digits += digitText(d);
+      // The bond order is written where the ring closes; a cis/trans mark goes here.
+      digits += (bondOrder(c.open, c.close) === 1 ? bondSymbol(c.open, c.close) : '') + digitText(d);
       ringPartners.push(c.close);
     }
     const kids = children.get(v)!;
@@ -305,7 +306,7 @@ export function tetrahedral(ed: Editor, v: number, order: number[], hydrogens: n
 }
 
 /**
- * Cis/trans marks for single bonds next to double bonds outside rings.
+ * Cis/trans marks for single bonds next to double bonds, except in rings too small for a trans bond.
  * Returns a lookup: for a bond written u then v, true for '/', false for '\\', undefined for none.
  */
 function cisTransMarks(
@@ -327,12 +328,13 @@ function cisTransMarks(
     if (bond.type !== BondType.DOUBLE) continue;
     const a = bond.atomId1;
     const b = bond.atomId2;
-    if (inRing(ed, a, b)) continue;
+    if (inSmallRing(ed, a, b)) continue;
     const subs = (x: number, partner: number) =>
       molecule
         .getConnectedAtoms(x)
         .map((n) => n.id)
-        .filter((n) => n !== partner && isTree(x, n) && orderOf(molecule.getBond(x, n)!, kekule) === 1);
+        .filter((n) => n !== partner && orderOf(molecule.getBond(x, n)!, kekule) === 1)
+        .sort((p, q) => Number(isTree(x, q)) - Number(isTree(x, p))); // ring closures only if there is nothing else
     const onA = subs(a, b);
     const onB = subs(b, a);
     if (!onA.length || !onB.length) continue;
@@ -364,17 +366,19 @@ function cisTransMarks(
   return (u, v) => getUp(u, v);
 }
 
-/** Whether bond a-b lies on a ring (b can be reached from a without it). */
-function inRing(ed: Editor, a: number, b: number): boolean {
+/** Whether bond a-b lies on a ring of at most 8 atoms. */
+function inSmallRing(ed: Editor, a: number, b: number): boolean {
   const molecule = ed.getMolecule();
-  const seen = new Set<number>([a]);
+  const steps = new Map<number, number>([[a, 1]]); // atoms from a, itself included
   const queue = [a];
   for (let i = 0; i < queue.length; i++) {
+    const count = steps.get(queue[i])! + 1;
+    if (count > 8) return false;
     for (const n of molecule.getConnectedAtoms(queue[i])) {
       if (queue[i] === a && n.id === b) continue;
       if (n.id === b) return true;
-      if (!seen.has(n.id)) {
-        seen.add(n.id);
+      if (!steps.has(n.id)) {
+        steps.set(n.id, count);
         queue.push(n.id);
       }
     }
