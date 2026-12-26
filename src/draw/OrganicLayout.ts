@@ -25,6 +25,8 @@ const REPULSION_RADIUS = 1.2;
 const REPULSION_WEIGHT = 0.5;
 /** Angular resolution of the placement search. */
 const DIRECTION_STEP = Math.PI / 12;
+/** Placement cost of putting a group inside a ring, in clashes: a crowded spot outside is still better. */
+const INSIDE_RING_COST = 1.2;
 const RELAX_STEPS = 600;
 const TWO_PI = 2 * Math.PI;
 
@@ -544,7 +546,7 @@ function placeBreadthFirst(
 
     for (const id of fresh) {
       if (placed.has(id)) continue;
-      const angle = bestDirection(atomId, origin, taken, ideal, placed, members, bondLength, exact);
+      const angle = bestDirection(atomId, origin, taken, ideal, placed, members, bondLength, exact, rings);
       placed.set(
         id,
         new Point2D(origin.x + bondLength * Math.cos(angle), origin.y + bondLength * Math.sin(angle))
@@ -576,12 +578,15 @@ function bestDirection(
   placed: Map<number, Point2D>,
   members: number[],
   bondLength: number,
-  exact: boolean = false
+  exact: boolean = false,
+  rings: number[][] = []
 ): number {
   // Prefer directions pointing away from the centre of the component built so far.
   const c = centroid(members, placed);
   const outward =
     Math.hypot(origin.x - c.x, origin.y - c.y) < 1e-6 ? -Math.PI / 2 : Math.atan2(origin.y - c.y, origin.x - c.x);
+
+  const drawnRings = rings.filter((r) => r.every((id) => placed.has(id))).map((r) => r.map((id) => placed.get(id)!));
 
   let best = outward;
   let bestScore = Infinity;
@@ -598,6 +603,9 @@ function bestDirection(
       if (d < COLLISION_RADIUS * bondLength) clashes += 1;
     }
 
+    // The middle of a six-membered ring is a full bond length from its atoms, so the clash test alone sees it as free.
+    if (drawnRings.some((ring) => insidePolygon(x, y, ring))) clashes += INSIDE_RING_COST;
+
     let minSeparation = Infinity;
     for (const t of taken) minSeparation = Math.min(minSeparation, angularDistance(angle, t));
     const spreadViolation =
@@ -610,6 +618,17 @@ function bestDirection(
     }
   }
   return best;
+}
+
+/** Whether (x, y) lies inside the polygon (even-odd rule). */
+function insidePolygon(x: number, y: number, polygon: Point2D[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i];
+    const b = polygon[j];
+    if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
 }
 
 // ---------- relaxation ----------
