@@ -245,12 +245,14 @@
         }
 
         .template-btn {
-            width: 50px;
-            height: 50px;
+            /* 44px, or smaller when the window is too short for all 13 buttons. */
+            --btn: clamp(34px, calc((100vh - var(--header-h) - 30px) / 13 - 6px), 44px);
+            width: 44px;
+            height: var(--btn);
             border: 1px solid #ddd;
             background: #f9f9f9;
             cursor: pointer;
-            font-size: 28px;
+            font-size: min(24px, calc(var(--btn) * 0.6));
             border-radius: 6px;
             transition: all 0.2s ease;
             display: flex;
@@ -1540,6 +1542,20 @@
                 <div class="template-group">
                     <button class="template-btn" id="nitrogenBtn" title="Nitrogen">
                         <span>N</span>
+                    </button>
+                </div>
+
+                <!-- 8a. Sulfur -->
+                <div class="template-group">
+                    <button class="template-btn" id="sulfurBtn" title="Sulfur">
+                        <span>S</span>
+                    </button>
+                </div>
+
+                <!-- 8a. Phosphorus -->
+                <div class="template-group">
+                    <button class="template-btn" id="phosphorusBtn" title="Phosphorus">
+                        <span>P</span>
                     </button>
                 </div>
 

@@ -6,11 +6,11 @@ TypeScript-based chemical structure drawing application, built from scratch.
 
 ## Download
 
-Current version: **0.32**
+Current version: **0.34**
 
 | Get TSDraw as | Download | How to use |
 |---|---|---|
-| Windows installer | [TSDraw-Setup-0.32.exe](https://github.com/zhaowenl-ux/tsdraw/raw/main/release/TSDraw-Setup-0.32.exe) (42 MB) | Run it, then start TSDraw from the Start menu. Installs for your user only; no administrator rights. |
+| Windows installer | [TSDraw-Setup-0.34.exe](https://github.com/zhaowenl-ux/tsdraw/raw/main/release/TSDraw-Setup-0.34.exe) (42 MB) | Run it, then start TSDraw from the Start menu. Installs for your user only; no administrator rights. |
 | Single HTML file (any OS) | [tsdraw.html](https://github.com/zhaowenl-ux/tsdraw/raw/main/release/tsdraw.html) (0.4 MB) | Save it and double-click it. Nothing to install. |
 | Source (developers) | `git clone https://github.com/zhaowenl-ux/tsdraw` | `npm install`, then `npm run dev` (see [Distribution](#distribution)). |
 

@@ -324,6 +324,8 @@ document.querySelectorAll<HTMLElement>('.expanded-menu-item').forEach((item) => 
 
 byId('oxygenBtn').addEventListener('click', () => setTool({ kind: 'atom', symbol: 'O' }));
 byId('nitrogenBtn').addEventListener('click', () => setTool({ kind: 'atom', symbol: 'N' }));
+byId('sulfurBtn').addEventListener('click', () => setTool({ kind: 'atom', symbol: 'S' }));
+byId('phosphorusBtn').addEventListener('click', () => setTool({ kind: 'atom', symbol: 'P' }));
 byId('periodicBtn').addEventListener('click', () => openPeriodicTable());
 byId('textBtn').addEventListener('click', () => {
   const selected = editor.selection?.kind === 'atom' ? editor.selection.id : undefined;

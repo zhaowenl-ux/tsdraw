@@ -33,7 +33,7 @@ const TUTORIAL = `
   <li><b>Draw a chain.</b> The single-bond tool is on at start. Click on the canvas, then keep clicking: each click adds the next bond. ${kbd('Esc')} ends the chain.</li>
   <li><b>Add a ring.</b> Press ${kbd('B')} for benzene (or ${kbd('4')}–${kbd('8')} for a 4- to 8-membered ring) and click an atom: the ring attaches to it. Keep the button held and drag to turn it; release to settle it.</li>
   <li><b>Change bonds.</b> Press ${kbd('2')} and click an existing bond to make it double, ${kbd('3')} for triple.</li>
-  <li><b>Change atoms.</b> Pick <b>O</b>, <b>N</b>, <b>H</b> (or <b>D</b>/<b>T</b>) or a halogen from the toolbar (or any element from the periodic table) and click an atom.</li>
+  <li><b>Change atoms.</b> Pick <b>O</b>, <b>N</b>, <b>S</b>, <b>P</b>, <b>H</b> (or <b>D</b>/<b>T</b>) or a halogen from the toolbar (or any element from the periodic table) and click an atom.</li>
   <li><b>Fine-tune.</b> Right-click an atom to set its charge, isotope (¹³C, D, ¹⁸F…) or stereo (R, S, abs, &amp;1, or1); right-click a bond to change its order or make it a wedge, hash or wavy bond.</li>
   <li><b>Tidy up.</b> <b>Clean up</b> in the top bar straightens the layout. ${kbd('Ctrl+Z')} undoes anything.</li>
   <li><b>Take it with you.</b> ${kbd('Ctrl+C')} copies the drawing as a MOL file; <b>Save as</b> writes SMILES or MOL; <b>PNG</b> exports an image.</li>
@@ -145,7 +145,7 @@ const TOPICS: Topic[] = [
     title: 'Atoms and labels',
     html: `
 <ul class="help-list">
-  <li><b>O</b>, <b>N</b>, the hydrogen button (hold it for deuterium D and tritium T) and the halogen button (hold it for F, Cl, Br, I) set the atom tool. Click empty space to add the atom, or an atom to change its element.</li>
+  <li><b>O</b>, <b>N</b>, <b>S</b>, <b>P</b>, the hydrogen button (hold it for deuterium D and tritium T) and the halogen button (hold it for F, Cl, Br, I) set the atom tool. Click empty space to add the atom, or an atom to change its element.</li>
   <li>The <b>periodic table</b> button opens every element.</li>
   <li>The <b>T</b> (text) tool writes a group on an atom: NO2, COOH, CF3, OMe, … ${kbd('Enter')} applies, ${kbd('Esc')} cancels.</li>
   <li><b>Expand</b> (top bar, or Structure › Expand labels) turns those labels into atoms and bonds — the selected ones, or all.</li>
