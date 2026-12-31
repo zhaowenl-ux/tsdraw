@@ -4,6 +4,7 @@ import { Molecule } from '../core/Molecule';
 import { BondDrawer } from '../draw/BondDrawer';
 import { CanvasRenderer } from '../draw/CanvasRenderer';
 import { DrawingStyle } from '../draw/DrawingStyle';
+import { Renderer } from '../draw/Renderer';
 import { Point2D } from '../draw/Point2D';
 import { Editor, Tool } from './editor';
 import { circlePolygon, moveToward } from './geometry';
@@ -106,7 +107,7 @@ export function drawScene(state: SceneState): void {
     // Double bonds: in a ring the short second line goes inside the ring; in a chain it goes on the
     // side of the substituents. Undefined means both lines centred on the bond (C=O, C=C with no substituents).
     const centre = bond.isDouble()
-      ? ringCentre(editor, molecule, bond) ?? substituentSide(editor, molecule, bond, labelled)
+      ? ringCentre(editor, molecule, bond, kekule) ?? substituentSide(editor, molecule, bond, labelled)
       : undefined;
 
     const isSelected = editor.isSelected(bond.atomId1, bond.atomId2);
@@ -156,7 +157,8 @@ export function drawScene(state: SceneState): void {
       atom.charge,
       labelDisc,
       overValence ? VALENCE_ERROR_COLOR : style.atomLabelColor(atom.element.symbol),
-      heavyH ? 0 : atom.isotope
+      heavyH ? 0 : atom.isotope,
+      atom.charge ? chargeSpot(renderer, editor, atom.id, labelled, labelDisc, labelTrim) : undefined
     );
     if (overValence) drawValenceMark(renderer, pos, ringRadius + 3);
   }
@@ -257,6 +259,57 @@ function stereoLabelSpot(editor: Editor, id: number, labelled: Set<number>, labe
     if (score > best.score) best = { score, at };
   }
   return best.at;
+}
+
+/**
+ * Where to centre the charge of a labelled atom: the usual upper right of the symbol, or, when a bond or another
+ * label is in the way there, the first of the other corners and sides that is clear (IUPAC GR-5.1).
+ * Undefined means the usual place.
+ */
+function chargeSpot(
+  renderer: CanvasRenderer,
+  editor: Editor,
+  id: number,
+  labelled: Set<number>,
+  labelDisc: number,
+  labelTrim: number
+): Point2D | undefined {
+  const style = renderer.getStyle();
+  const molecule = editor.getMolecule();
+  const atom = molecule.getAtom(id)!;
+  const c = editor.getPosition(id)!;
+  const hw = renderer.measureText(Renderer.chargeText(atom.charge), style.chargeFontSize, style.atomFontFamily).width / 2;
+  const hh = style.chargeFontSize * 0.35;
+  const near = editor.bondLength + 3 * labelDisc;
+  const obstacles: Array<{ p: Point2D; r: number }> = [];
+  for (const other of molecule.getAtoms()) {
+    const p = editor.getPosition(other.id);
+    if (p && other.id !== id && labelled.has(other.id) && p.distanceTo(c) < near) obstacles.push({ p, r: labelDisc * 0.8 });
+  }
+  for (const bond of molecule.getBonds()) {
+    const ends = bondEndpoints(editor, bond, labelled, labelTrim);
+    if (!ends || Math.min(ends[0].distanceTo(c), ends[1].distanceTo(c)) > near) continue;
+    const [p, q] = ends;
+    // Half the width of what is drawn: one line, two or three lines, a wedge.
+    const r = bond.type === BondType.SINGLE ? (bond.chirality === BondChirality.NONE ? 1 : 3) : 4;
+    const steps = Math.max(8, Math.ceil(p.distanceTo(q) / 2));
+    for (let k = 0; k <= steps; k++) obstacles.push({ p: new Point2D(p.x + ((q.x - p.x) * k) / steps, p.y + ((q.y - p.y) * k) / steps), r });
+  }
+  const side = labelDisc - 1 + hw;
+  const up = labelDisc - 1;
+  const places: Array<[number, number]> = [[side, -up], [-side, -up], [side, up], [-side, up], [0, -up - hh - 1], [0, up + hh + 1], [side + 1, 0], [-side - 1, 0]];
+  let best = { clear: -Infinity, at: -1 };
+  places.forEach(([dx, dy], i) => {
+    if (atom.isotope && dx < 0 && dy <= 0) return; // the mass number is there
+    let clear = 1;
+    for (const o of obstacles) {
+      const ex = Math.max(Math.abs(o.p.x - c.x - dx) - hw, 0);
+      const ey = Math.max(Math.abs(o.p.y - c.y - dy) - hh, 0);
+      clear = Math.min(clear, Math.hypot(ex, ey) - o.r);
+    }
+    if (clear > best.clear + 0.01) best = { clear, at: i };
+  });
+  return best.at > 0 ? new Point2D(c.x + places[best.at][0], c.y + places[best.at][1]) : undefined;
 }
 
 /** Unit vector from an atom into the widest gap between its bonds (straight up for a lone atom). */
@@ -487,37 +540,70 @@ function substituentSide(editor: Editor, molecule: Molecule, bond: Bond, labelle
 }
 
 /**
- * Centre of the smallest ring containing the bond (centroid of its atoms),
- * or undefined if the bond is not in a ring.
+ * Centre of the ring a double bond's second line is drawn in (centroid of its atoms), or undefined if the bond
+ * is not in a ring. Of several small rings: a benzene ring first, then the one with more double bonds, then the
+ * smaller one (IUPAC GR-1.10.4).
  */
-function ringCentre(editor: Editor, molecule: Molecule, bond: Bond): Point2D | undefined {
+function ringCentre(editor: Editor, molecule: Molecule, bond: Bond, kekule: Map<string, BondType>): Point2D | undefined {
   const a = bond.atomId1;
   const b = bond.atomId2;
-  // BFS from a to b without using the a-b bond.
-  const prev = new Map<number, number>([[a, -1]]);
-  const queue = [a];
-  while (queue.length && !prev.has(b)) {
-    const v = queue.shift()!;
-    for (const nb of molecule.getBondsForAtom(v)) {
-      const w = nb.atomId1 === v ? nb.atomId2 : nb.atomId1;
-      if (prev.has(w) || (v === a && w === b)) continue;
-      prev.set(w, v);
-      queue.push(w);
+  const neighbours = (v: number) => molecule.getConnectedAtoms(v).map((n) => n.id);
+  /** Shortest path from `from` to `to` that avoids some atoms and is at most `limit` atoms long. */
+  const path = (from: number, to: number, avoid: number[], limit: number): number[] | null => {
+    const prev = new Map<number, number>([[from, -1]]);
+    let layer = [from];
+    for (let length = 1; layer.length && !prev.has(to) && length < limit; length++) {
+      const next: number[] = [];
+      for (const v of layer) {
+        for (const w of neighbours(v)) {
+          if (prev.has(w) || avoid.includes(w) || (v === a && w === b)) continue;
+          prev.set(w, v);
+          next.push(w);
+        }
+      }
+      layer = next;
+    }
+    if (!prev.has(to)) return null;
+    const found: number[] = [];
+    for (let v = to; v !== -1; v = prev.get(v)!) found.push(v);
+    return found;
+  };
+  const smallest = path(a, b, [], Infinity);
+  if (!smallest) return undefined;
+
+  let ring = smallest;
+  const sideA = neighbours(a).filter((n) => n !== b);
+  const sideB = neighbours(b).filter((n) => n !== a);
+  if (sideA.length > 1 && sideB.length > 1) {
+    const isDouble = (p: number, q: number) => displayBond(molecule.getBond(p, q)!, kekule).type === BondType.DOUBLE;
+    const rank = (r: number[]): number => {
+      const doubles = r.filter((v, i) => isDouble(v, r[(i + 1) % r.length])).length;
+      const benzene = r.length === 6 && doubles === 3 && r.every((v, i) => isDouble(v, r[(i + 1) % 6]) !== isDouble(r[(i + 1) % 6], r[(i + 2) % 6]));
+      return (benzene ? 1000 : 0) + doubles * 10 - r.length;
+    };
+    let best = rank(smallest);
+    for (const x of sideA) {
+      for (const y of sideB) {
+        const rest = path(x, y, [a, b], 6);
+        if (!rest) continue;
+        const candidate = [a, ...rest.reverse(), b];
+        if (rank(candidate) > best) {
+          best = rank(candidate);
+          ring = candidate;
+        }
+      }
     }
   }
-  if (!prev.has(b)) return undefined;
 
   let x = 0;
   let y = 0;
-  let n = 0;
-  for (let v = b; v !== -1; v = prev.get(v)!) {
+  for (const v of ring) {
     const p = editor.getPosition(v);
     if (!p) return undefined;
     x += p.x;
     y += p.y;
-    n++;
   }
-  return new Point2D(x / n, y / n);
+  return new Point2D(x / ring.length, y / ring.length);
 }
 
 /** Bond end points, shortened at labelled atoms and ordered so a stereo bond starts at its centre. */

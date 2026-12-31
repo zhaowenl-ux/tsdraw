@@ -3,7 +3,9 @@ import { Editor } from '../src/app/editor';
 import { toMolfile, toSmiles } from '../src/app/export';
 import { parseMolecule, parseMolfile, parseSmiles } from '../src/app/import';
 import { Point2D } from '../src/draw/Point2D';
-import { BondType } from '../src/core/Bond';
+import { BondChirality, BondType } from '../src/core/Bond';
+import { CoordinateGenerator } from '../src/draw/CoordinateGenerator';
+import { DrawingConfig } from '../src/draw/DrawingConfig';
 import { smallRings } from '../src/draw/OrganicLayout';
 
 /*
@@ -69,7 +71,8 @@ describe('paste SMILES', () => {
         const cx = ring.reduce((sum, id) => sum + at.get(id)!.x, 0) / 6;
         const cy = ring.reduce((sum, id) => sum + at.get(id)!.y, 0) / 6;
         // The inner radius of a regular hexagon with 30 px sides is 26 px.
-        const inside = doc.atoms.filter((a) => !ring.includes(a.id) && Math.hypot(a.x - cx, a.y - cy) < 20);
+        // (The H drawn at a crowded ring fusion may sit inside a ring, as in most steroid drawings.)
+        const inside = doc.atoms.filter((a) => a.symbol !== 'H' && !ring.includes(a.id) && Math.hypot(a.x - cx, a.y - cy) < 20);
         expect(inside.map((a) => `${name} ${a.symbol}${a.id}`)).toEqual([]);
       }
     }
@@ -79,6 +82,87 @@ describe('paste SMILES', () => {
     expect(() => parseSmiles('C1CC', 30)).toThrow(/never closed/);
     expect(() => parseSmiles('hello world', 30)).toThrow(/Not a valid SMILES/);
     expect(() => parseMolecule('   ', 30)).toThrow();
+  });
+});
+
+describe('stereo drawn the way IUPAC recommends', () => {
+  const stereoBonds = (text: string) => {
+    const doc = parseSmiles(text, 30);
+    const symbol = new Map(doc.atoms.map((a) => [a.id, a.symbol]));
+    const marked = doc.bonds.filter((b) => b.chirality !== BondChirality.NONE);
+    return { doc, marked, ends: marked.map((b) => symbol.get(b.a === b.stereoCentre ? b.b : b.a)) };
+  };
+
+  it('draws and wedges the H of ring fusions instead of wedging a ring bond', () => {
+    // cis- and trans-decalin: one H on each fusion atom, both on the same side or on opposite sides.
+    const cis = stereoBonds('C1CC[C@H]2CCCC[C@H]2C1');
+    const trans = stereoBonds('C1CC[C@@H]2CCCC[C@H]2C1');
+    expect(cis.ends).toEqual(['H', 'H']);
+    expect(trans.ends).toEqual(['H', 'H']);
+    expect(cis.marked[0].chirality).toBe(cis.marked[1].chirality);
+    expect(trans.marked[0].chirality).not.toBe(trans.marked[1].chirality);
+  });
+
+  it('draws the H of a centre whose other bonds all go to rings or stereocentres', () => {
+    const { ends } = stereoBonds('O=C1CCCC[C@@H]1[C@H]1CCCCC1=O');
+    expect(ends).toEqual(['H', 'H']);
+  });
+
+  it('draws no H where a wedge on a side group will do, nor on carbons without a wedge', () => {
+    for (const text of ['C[C@H](N)C(=O)O', 'C[C@H]1CCCCC1=O', 'C1CCC2CCCCC2C1', 'CCO']) {
+      expect(parseSmiles(text, 30).atoms.some((a) => a.symbol === 'H')).toBe(false);
+    }
+    // Bridgeheads keep the wedge on the bridge.
+    expect(parseSmiles('C1C[C@H]2C[C@@H]1C=C2', 30).atoms.some((a) => a.symbol === 'H')).toBe(false);
+  });
+
+  it('keeps the hydrogens it draws apart from the other atoms in steroids', () => {
+    const { doc } = stereoBonds('C[C@]12CC[C@H]3[C@@H](CC=C4C[C@@H](O)CC[C@]34C)[C@@H]1CC[C@@H]2O');
+    const drawn = doc.atoms.filter((a) => a.symbol === 'H');
+    expect(drawn.length).toBe(3);
+    for (const h of drawn) {
+      const nearest = Math.min(...doc.atoms.filter((a) => a !== h).map((a) => Math.hypot(a.x - h.x, a.y - h.y)));
+      expect(nearest).toBeGreaterThan(15);
+    }
+  });
+
+  it('keeps the rings and the stereo unchanged when a drawing with such hydrogens is cleaned up', () => {
+    const ed = new Editor(30);
+    ed.insertDocument(parseSmiles('C[C@]12CC[C@H]3[C@@H](CC=C4C[C@@H](O)CC[C@]34C)[C@@H]1CC[C@@H]2O', 30), new Point2D(300, 300));
+    const lengths = (hydrogens: boolean) =>
+      ed
+        .getMolecule()
+        .getBonds()
+        .filter((b) => [b.atomId1, b.atomId2].some((id) => ed.getMolecule().getAtom(id)!.element.symbol === 'H') === hydrogens)
+        .map((b) => ed.getPosition(b.atomId1)!.distanceTo(ed.getPosition(b.atomId2)!) / 30);
+    const before = { smiles: toSmiles(ed).text, frame: lengths(false) };
+    ed.relayout(new CoordinateGenerator(new DrawingConfig({ bondLength: 30 })));
+    expect(toSmiles(ed).text).toBe(before.smiles);
+    lengths(false).forEach((length, i) => expect(length).toBeCloseTo(before.frame[i], 2));
+    expect(lengths(true).length).toBe(3);
+    for (const length of lengths(true)) expect(length).toBeGreaterThan(0.65);
+  });
+
+  it('keeps stereocentres at S and P with three bonds', () => {
+    expect(roundTrip('CC[S@](C)=O')).toMatch(/\[S@@?\]/);
+    expect(roundTrip('CC[S@](C)=O')).not.toBe(roundTrip('CC[S@@](C)=O'));
+    expect(roundTrip('CC[P@](C)Cc1ccccc1')).toMatch(/\[P@@?\]/);
+  });
+
+  it('shows an open cis/trans as a wavy bond and does not export it as one isomer', () => {
+    const { marked } = stereoBonds('CC=CCCC');
+    expect(marked.map((b) => b.chirality)).toEqual([BondChirality.EITHER]);
+    expect(roundTrip('CC=CC')).toBe('CC=CC');
+    expect(roundTrip('C/C=C/C')).toBe('C\\C=C\\C');
+    // Nothing to leave open: two equal groups at one end, a ring, or an end of the chain.
+    for (const text of ['CC=C(C)C', 'C1CCC=CC1', 'CC=C', 'CC(=O)C', 'c1ccccc1', 'CC=C=CC']) {
+      expect(stereoBonds(text).marked).toEqual([]);
+    }
+  });
+
+  it('writes consistent cis/trans marks where double bonds branch', () => {
+    // Four E propenyl groups on one C=C; every group keeps its own geometry (checked against RDKit).
+    expect(roundTrip('C/C=C/C(/C=C/C)=C(/C=C/C)/C=C/C')).toBe(roundTrip(roundTrip('C/C=C/C(/C=C/C)=C(/C=C/C)/C=C/C')));
   });
 });
 

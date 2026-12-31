@@ -313,7 +313,8 @@ export abstract class Renderer {
   // ===== Atom Drawing Methods =====
 
   /**
-   * Draw an atom with optional label, charge and isotope (mass number as a superscript before the symbol)
+   * Draw an atom with optional label, charge and isotope (mass number as a superscript before the symbol).
+   * The charge goes to the upper right of the symbol unless `chargeCentre` gives another place for its middle.
    */
   drawAtom(
     position: Point2D,
@@ -321,7 +322,8 @@ export abstract class Renderer {
     charge: number = 0,
     radius: number = this.style.atomRadius,
     color: string = this.style.atomColor,
-    isotope: number = 0
+    isotope: number = 0,
+    chargeCentre?: Point2D
   ): void {
     // Draw selection circle (usually hidden, shown on hover/select)
     // this.drawCircle(position, radius, this.style.selectionColor, undefined, 1);
@@ -355,20 +357,25 @@ export abstract class Renderer {
     // Draw formal charge if non-zero
     if (charge !== 0) {
       // Chemistry convention: +, −, 2+, 3− (not +1 / -1).
-      const magnitude = Math.abs(charge);
-      const chargeText = `${magnitude === 1 ? '' : magnitude}${charge > 0 ? '+' : '\u2212'}`;
+      const chargeText = Renderer.chargeText(charge);
       // Tucked against the upper right of the symbol, clear of most bonds.
       const chargeX = position.x + radius - 1;
       const chargeY = position.y - radius + 1;
       this.drawText(
         chargeText,
-        new Point2D(chargeX, chargeY),
+        chargeCentre ?? new Point2D(chargeX, chargeY),
         this.style.chargeColor,
         this.style.chargeFontSize,
         this.style.atomFontFamily,
-        'left'
+        chargeCentre ? 'center' : 'left'
       );
     }
+  }
+
+  /** How a formal charge is written: +, \u2212, 2+, 3\u2212. */
+  static chargeText(charge: number): string {
+    const magnitude = Math.abs(charge);
+    return `${magnitude === 1 ? '' : magnitude}${charge > 0 ? '+' : '\u2212'}`;
   }
 
   /**
