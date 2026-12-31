@@ -1,10 +1,12 @@
 import { StereoGroup } from '../core/Atom';
 import { BondChirality, BondType } from '../core/Bond';
 import { periodicTable } from '../core/Element';
-import { layoutOrganic } from '../draw/OrganicLayout';
+import { layoutOrganic, smallRings } from '../draw/OrganicLayout';
 import { Point2D } from '../draw/Point2D';
 import { Editor, EditorDocument } from './editor';
-import { tetrahedral } from './export';
+import { LONE_PAIR_CENTRES, tetrahedral } from './export';
+import { adjacencyOf, hydrogenSpot, unevenAround, widestGap } from './stereoHydrogen';
+import { bondKey } from '../core/Kekule';
 import { labelAnchorElement } from './labels';
 
 /**
@@ -13,7 +15,9 @@ import { labelAnchorElement } from './labels';
  *
  * - MOL files keep their own 2D coordinates (scaled, y flipped) and wedge/hash bonds.
  * - SMILES are laid out with the organic layout; cis/trans (/ \) is kept, and @/@@ stereocentres
- *   get a wedge or hash that gives the same configuration.
+ *   get a wedge or hash that gives the same configuration. Where that wedge would have to lie in a ring or
+ *   point at another stereocentre, the centre's hydrogen is drawn and wedged instead (IUPAC ST-0.5, ST-1.3.2).
+ * - Double bonds whose cis/trans is left open get a wavy bond (IUPAC ST-4.4).
  * Atoms that are not elements (R, *, aliases) become text labels.
  */
 
@@ -69,12 +73,15 @@ export function parseMolfile(text: string, bondLength: number): ParsedDocument {
       b.type === 2 ? BondType.DOUBLE : b.type === 3 ? BondType.TRIPLE : b.type === 4 ? BondType.AROMATIC : BondType.SINGLE;
     return { a: b.a + 1, b: b.b + 1, type, chirality, stereoCentre: chirality === BondChirality.NONE ? null : b.a + 1 };
   });
+  // "Cis or trans" double bonds (V2000 bond stereo 3) are drawn with a wavy bond.
+  const open = raw.bonds.map((_, i) => i).filter((i) => raw.bonds[i].type === 2 && raw.bonds[i].stereo === 3);
+  markOpenDoubleBonds(atoms, bonds, open);
   return { atoms, bonds };
 }
 
 interface RawMol {
   atoms: Array<{ symbol: string; x: number; y: number; charge: number; alias?: string; isotope?: number; stereoGroup?: StereoGroup }>;
-  /** 0-based atom indexes; type 1/2/3/4 (aromatic); stereo in V2000 terms (1 wedge, 6 hash, 4 either). */
+  /** 0-based atom indexes; type 1/2/3/4 (aromatic); stereo in V2000 terms (1 wedge, 6 hash, 4 either; 3 on a double bond: cis or trans). */
   bonds: Array<{ a: number; b: number; type: number; stereo: number }>;
 }
 
@@ -168,7 +175,7 @@ function readV3000(lines: string[], countsAt: number): RawMol {
       const f = l.split(/\s+/);
       const cfg = Number((l.match(/CFG=(\d)/) ?? [])[1] ?? 0);
       // V3000 CFG: 1 wedge, 3 hash, 2 either.
-      const stereo = cfg === 1 ? 1 : cfg === 3 ? 6 : cfg === 2 ? 4 : 0;
+      const stereo = cfg === 1 ? 1 : cfg === 3 ? 6 : cfg === 2 ? (Number(f[1]) === 2 ? 3 : 4) : 0;
       bonds.push({ a: index.get(f[2])!, b: index.get(f[3])!, type: Number(f[1]), stereo });
     } else if (block === 'COLLECTION') {
       // Enhanced stereo: MDLV30/STEABS (absolute), STERACn (racemic: "&n"), STERELn (relative: "or n").
@@ -247,19 +254,36 @@ export function parseSmiles(smiles: string, bondLength: number): ParsedDocument 
   ed.loadDocument(doc);
 
   // Stereocentres: a wedge (or hash) on one bond, whichever gives the written @/@@.
+  const rings = smallRings(adjacencyOf(doc));
   for (let i = 0; i < atoms.length; i++) {
     const atom = atoms[i];
     if (!atom.chiral) continue;
-    const order = atom.order.map((n) => n + 1);
-    const h = atom.hCount ?? 0;
+    let order = atom.order.map((n) => n + 1);
+    // The lone pair of a three-bonded S, Se, P or As stereocentre takes the place of a hydrogen.
+    const lonePair = order.length === 3 && !atom.hCount && LONE_PAIR_CENTRES.has(atom.symbol);
+    let h = lonePair ? 1 : atom.hCount ?? 0;
     if (order.length + h !== 4 || h > 1) continue;
     const centre = i + 1;
     // Prefer a bond to an atom that is not a stereocentre itself, outside rings, to a small branch.
-    const candidates = [...order].sort((p, q) => {
-      const score = (n: number) =>
-        (atoms[n - 1].chiral ? 10 : 0) + (inRing(bonds, centre - 1, n - 1) ? 5 : 0) + atoms[n - 1].order.length;
-      return score(p) - score(q);
-    });
+    const score = (n: number) =>
+      n > atoms.length
+        ? -1 // the hydrogen drawn for this centre
+        : (atoms[n - 1].chiral ? 10 : 0) + (inRing(bonds, centre - 1, n - 1) ? 5 : 0) + atoms[n - 1].order.length;
+    // Only ring bonds and bonds to other stereocentres left: draw the hydrogen and put the wedge on it.
+    // Bridgeheads keep their wedge on the bridge.
+    const crowded = order.every((n) => atoms[n - 1].chiral || inRing(bonds, centre - 1, n - 1));
+    if (h === 1 && !lonePair && crowded && !isBridgehead(centre, rings)) {
+      const at = hydrogenSpot(doc, centre, rings, bondLength);
+      if (at) {
+        const id = doc.atoms.length + 1;
+        doc.atoms.push({ id, symbol: 'H', charge: 0, x: at.x, y: at.y });
+        doc.bonds.push({ a: centre, b: id, type: BondType.SINGLE, chirality: BondChirality.NONE, stereoCentre: null });
+        order = [...order];
+        order.splice(atom.hasPrevious ? 1 : 0, 0, id);
+        h = 0;
+      }
+    }
+    const candidates = [...order].sort((p, q) => score(p) - score(q));
     for (const n of candidates) {
       const bond = doc.bonds.find((b) => (b.a === centre && b.b === n) || (b.a === n && b.b === centre))!;
       if (bond.chirality !== BondChirality.NONE || bond.type !== BondType.SINGLE) continue;
@@ -273,11 +297,110 @@ export function parseSmiles(smiles: string, bondLength: number): ParsedDocument 
         continue;
       }
       if (got !== atom.chiral) bond.chirality = BondChirality.HASH;
+      // One wedge beside three plain bonds that all lie on one side is hard to read: give the bond next to it
+      // the opposite mark, so two plain bonds, a wedge and a hash are left (IUPAC ST-1.1.4).
+      if (order.length === 4 && unevenAround(doc, centre) && widestGap(doc, centre, [n]) > (175 * Math.PI) / 180) {
+        for (const m of candidates.filter((x) => x !== n && score(x) < 5)) {
+          const second = doc.bonds.find((b) => (b.a === centre && b.b === m) || (b.a === m && b.b === centre))!;
+          if (second.type !== BondType.SINGLE || second.chirality !== BondChirality.NONE || widestGap(doc, centre, [n, m]) < (185 * Math.PI) / 180) continue;
+          second.chirality = bond.chirality === BondChirality.WEDGE ? BondChirality.HASH : BondChirality.WEDGE;
+          second.stereoCentre = centre;
+          ed.loadDocument(doc);
+          if (tetrahedral(ed, centre, order, h, atom.hasPrevious) === atom.chiral) break;
+          second.chirality = BondChirality.NONE;
+          second.stereoCentre = null;
+        }
+      }
       ed.loadDocument(doc);
       break;
     }
   }
+
+  markOpenDoubleBonds(doc.atoms, doc.bonds, openDoubleBonds(atoms, bonds, types));
   return { atoms: doc.atoms, bonds: doc.bonds };
+}
+
+/** Whether two rings through the atom share more than one bond (norbornane C1 is one, a decalin fusion atom is not). */
+function isBridgehead(id: number, rings: number[][]): boolean {
+  const own = rings.filter((r) => r.includes(id));
+  return own.some((r, i) => own.slice(i + 1).some((q) => q.filter((x) => r.includes(x)).length > 2));
+}
+
+/**
+ * Double bonds that could be cis or trans but are written without / and \ (indexes into `bonds`).
+ * Each end needs two different substituents; a hydrogen or the lone pair of N counts as one. Rings are left out.
+ */
+function openDoubleBonds(atoms: SAtom[], bonds: SBond[], types: BondType[]): number[] {
+  const known = new Set(cisTransOf(bonds, types).map((g) => bondKey(g.a - 1, g.b - 1)));
+  const candidates = bonds
+    .map((_, i) => i)
+    .filter((i) => types[i] === BondType.DOUBLE && bonds[i].order === 2 && !known.has(bondKey(bonds[i].a, bonds[i].b)));
+  if (candidates.length === 0) return [];
+  const classes = symmetryClasses(atoms, bonds, types);
+  const orders = (v: number) => bonds.reduce((sum, b, i) => sum + (b.a === v || b.b === v ? types[i] : 0), 0);
+  const twoSided = (v: number, partner: number): boolean => {
+    if (atoms[v].label) return false;
+    const others = atoms[v].order.filter((n) => n !== partner);
+    if (others.length === 2) return atoms[v].symbol === 'C' && classes[others[0]] !== classes[others[1]];
+    if (others.length !== 1 || atoms[others[0]].symbol === 'H') return false;
+    // Three bonds in all: a carbon has a hydrogen as well, a nitrogen its lone pair. More: a cumulene.
+    return (atoms[v].symbol === 'C' || atoms[v].symbol === 'N') && atoms[v].charge === 0 && orders(v) === 3;
+  };
+  return candidates.filter((i) => {
+    const { a, b } = bonds[i];
+    return !inRing(bonds, a, b) && twoSided(a, b) && twoSided(b, a);
+  });
+}
+
+/** Numbers that are equal for atoms no bond table can tell apart (constitutional symmetry; stereo is ignored). */
+function symmetryClasses(atoms: SAtom[], bonds: SBond[], types: BondType[]): number[] {
+  const around: Array<Array<[number, number]>> = atoms.map(() => []);
+  bonds.forEach((b, i) => {
+    const order = b.order === 0 ? 1.5 : types[i];
+    around[b.a].push([order, b.b]);
+    around[b.b].push([order, b.a]);
+  });
+  const rank = (keys: string[]): number[] => {
+    const seen = new Map([...new Set(keys)].sort().map((k, i) => [k, i]));
+    return keys.map((k) => seen.get(k)!);
+  };
+  let classes = rank(atoms.map((a) => `${a.label ?? a.symbol} ${a.charge} ${a.isotope ?? 0} ${a.hCount ?? ''} ${a.order.length}`));
+  for (;;) {
+    const next = rank(classes.map((c, v) => `${c}|${around[v].map(([o, n]) => `${o}:${classes[n]}`).sort().join(',')}`));
+    if (new Set(next).size === new Set(classes).size) return next;
+    classes = next;
+  }
+}
+
+/**
+ * Show that cis/trans is open for the given double bonds: a wavy bond at one end (IUPAC ST-4.4). The end with
+ * a single substituent is preferred; the wavy bond never runs to an atom that is, or could be, a stereocentre.
+ */
+function markOpenDoubleBonds(atoms: DocAtom[], bonds: DocBond[], open: number[]): void {
+  if (open.length === 0) return;
+  const at = new Map<number, DocBond[]>(atoms.map((a) => [a.id, []]));
+  for (const b of bonds) {
+    at.get(b.a)!.push(b);
+    at.get(b.b)!.push(b);
+  }
+  const far = (b: DocBond, v: number) => (b.a === v ? b.b : b.a);
+  // A saturated carbon with three or four other atoms, or one that already carries a wedge, may be a stereocentre.
+  const maybeCentre = (v: number) =>
+    at.get(v)!.some((b) => b.stereoCentre === v) || (at.get(v)!.length >= 3 && at.get(v)!.every((b) => b.type === BondType.SINGLE));
+  for (const i of open) {
+    const ends = [bonds[i].a, bonds[i].b].map((v) => {
+      const plain = at.get(v)!.filter((b) => b !== bonds[i] && b.type === BondType.SINGLE && b.chirality === BondChirality.NONE);
+      const free = plain.filter((b) => !maybeCentre(far(b, v)));
+      const shared = free.some((b) => at.get(far(b, v))!.some((x) => x.type === BondType.DOUBLE && far(x, far(b, v)) !== v));
+      return { v, free, cost: (free.length === 0 ? 100 : 0) + (at.get(v)!.length > 2 ? 10 : 0) + (shared ? 1 : 0) };
+    });
+    const end = ends[0].cost <= ends[1].cost ? ends[0] : ends[1];
+    const wavy = end.free.length ? end.free : [];
+    for (const b of wavy) {
+      b.chirality = BondChirality.EITHER;
+      b.stereoCentre = end.v;
+    }
+  }
 }
 
 /** Tokenise and read a SMILES string into atoms and bonds (indexes from 0). */

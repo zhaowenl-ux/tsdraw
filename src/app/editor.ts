@@ -9,7 +9,8 @@ import { labelAnchorElement, labelAtomCounts } from './labels';
 import { ValenceProblem, maxValence, valenceProblems } from './valence';
 import { stereoHandedness } from './stereo';
 import { fragmentFor } from './expand';
-import { layoutOrganic } from '../draw/OrganicLayout';
+import { layoutOrganic, smallRings } from '../draw/OrganicLayout';
+import { adjacencyOf, gapSpot, hydrogenSpot } from './stereoHydrogen';
 import { pointInPolygon, regularPolygon, ringCentreFromAnchor, ringRadius, distanceToSegment } from './geometry';
 import { Arrow, ArrowKind, MIN_ARROW_LENGTH, arrowName, distanceToArrow, isArrowKind } from './arrows';
 
@@ -1052,8 +1053,17 @@ export class Editor {
   relayout(generator: CoordinateGenerator, _centre?: Point2D): void {
     if (this.atomCount() === 0) return;
     // Passing the drawn positions keeps each double bond's Z/E (cis/trans) arrangement.
-    const coords = generator.generateCoordinates(this.molecule, undefined, this.positions);
+    // The H of a ring-fusion stereocentre is left out and put back afterwards: it must not push the rings apart.
+    const held = this.stereoHydrogens();
+    let frame = this.molecule;
+    if (held.size > 0) {
+      frame = new Molecule(); // not clone(): that renumbers the atoms
+      for (const a of this.molecule.getAtoms()) if (!held.has(a.id)) frame.addAtom(a.element, a.position, a.charge, a.id);
+      for (const b of this.molecule.getBonds()) if (frame.hasAtom(b.atomId1) && frame.hasAtom(b.atomId2)) frame.addBond(b);
+    }
+    const coords = generator.generateCoordinates(frame, undefined, this.positions);
     if (coords.size === 0) return;
+    this.placeHydrogens(held, coords);
 
     const next = new Map<number, Point2D>();
     const pieces: number[][] = [];
@@ -1109,6 +1119,42 @@ export class Editor {
         if (bond.chirality === BondChirality.WEDGE) bond.chirality = BondChirality.HASH;
         else if (bond.chirality === BondChirality.HASH) bond.chirality = BondChirality.WEDGE;
       }
+    }
+  }
+
+  /** Hydrogens drawn at a stereocentre that has three other bonds, each with its centre. */
+  private stereoHydrogens(): Map<number, number> {
+    const held = new Map<number, number>();
+    const centres = new Set(this.stereoCentres.values());
+    for (const atom of this.molecule.getAtoms()) {
+      if (atom.element.symbol !== 'H' || atom.isotope || atom.charge !== 0 || this.getLabel(atom.id) !== undefined) continue;
+      const bonded = this.molecule.getConnectedAtoms(atom.id);
+      if (bonded.length !== 1 || !centres.has(bonded[0].id)) continue;
+      const centre = bonded[0].id;
+      const others = this.molecule.getConnectedAtoms(centre).filter((n) => n.id !== atom.id);
+      if (others.length === 3 && others.every((n) => n.element.symbol !== 'H')) held.set(atom.id, centre);
+    }
+    return held;
+  }
+
+  /** Add positions for hydrogens (H -> its centre) to a layout made without them. */
+  private placeHydrogens(held: Map<number, number>, coords: Map<number, Point2D>): void {
+    if (held.size === 0) return;
+    const placed = (id: number) => coords.has(id);
+    const sketch = {
+      atoms: [...coords].map(([id, p]) => ({ id, x: p.x, y: p.y })),
+      bonds: this.molecule
+        .getBonds()
+        .filter((b) => placed(b.atomId1) && placed(b.atomId2))
+        .map((b) => ({ a: b.atomId1, b: b.atomId2 })),
+    };
+    const rings = smallRings(adjacencyOf(sketch));
+    for (const [h, centre] of held) {
+      if (!coords.has(centre)) continue;
+      const spot = hydrogenSpot(sketch, centre, rings, this.bondLength) ?? gapSpot(sketch, centre, this.bondLength);
+      coords.set(h, spot);
+      sketch.atoms.push({ id: h, x: spot.x, y: spot.y });
+      sketch.bonds.push({ a: centre, b: h });
     }
   }
 

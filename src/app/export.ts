@@ -121,6 +121,9 @@ function molDate(): string {
 // SMILES
 // =====================================================================================
 
+/** Elements that can be stereocentres with three bonds and a lone pair (sulfoxides, phosphines...). */
+export const LONE_PAIR_CENTRES = new Set(['S', 'Se', 'P', 'As']);
+
 const ORGANIC_SUBSET = new Set(['B', 'C', 'N', 'O', 'P', 'S', 'F', 'Cl', 'Br', 'I']);
 /** Valences SMILES assumes for bare organic-subset atoms. */
 const SMILES_VALENCE: Record<string, number[]> = {
@@ -271,7 +274,8 @@ function heightOf(ed: Editor, centre: number, neighbour: number): number {
 /**
  * '@' or '@@' for a drawn stereocentre (narrow end of a wedge/hash), given its neighbours in SMILES
  * order; '' when it is not one or the drawing leaves it undefined. An implicit hydrogen counts as the
- * neighbour right after the preceding atom, or as the first one when the atom starts the SMILES.
+ * neighbour right after the preceding atom, or as the first one when the atom starts the SMILES; so does the
+ * lone pair of a three-bonded S or P.
  */
 export function tetrahedral(ed: Editor, v: number, order: number[], hydrogens: number, hasParent: boolean): string {
   const isCentre = ed
@@ -282,6 +286,8 @@ export function tetrahedral(ed: Editor, v: number, order: number[], hydrogens: n
         (b.chirality === BondChirality.WEDGE || b.chirality === BondChirality.HASH) &&
         ed.getStereoCentre(b.atomId1, b.atomId2) === v
     );
+  // A three-bonded S, Se, P or As has a lone pair where another centre has its fourth neighbour.
+  if (order.length === 3 && hydrogens === 0 && LONE_PAIR_CENTRES.has(ed.getMolecule().getAtom(v)!.element.symbol)) hydrogens = 1;
   if (!isCentre || order.length + hydrogens !== 4 || hydrogens > 1) return '';
 
   const c = ed.getPosition(v)!;
@@ -324,11 +330,32 @@ function cisTransMarks(
   };
   const isTree = (a: number, b: number) => parentOf.get(a) === b || parentOf.get(b) === a;
 
-  for (const bond of molecule.getBonds()) {
-    if (bond.type !== BondType.DOUBLE) continue;
+  // An end with two substituents: once one carries a mark, the other is on the opposite side whether marked or not.
+  const partners = new Map<number, number>(); // the marked substituent, for ends of double bonds already done
+  const impliedUp = (from: number, to: number): boolean | undefined => {
+    const own = getUp(from, to);
+    if (own !== undefined) return own;
+    const s = partners.get(to);
+    const up = s === undefined || s === from ? undefined : getUp(to, s);
+    return up; // `to` sees `from` on the side opposite s, so `from` sees `to` on the side of s
+  };
+
+  // Conjugated double bonds share marks: finish a chain of them before starting the next, or they may disagree.
+  const waiting = molecule.getBonds().filter((x) => x.type === BondType.DOUBLE);
+  const touched = (v: number, partner: number) =>
+    molecule.getConnectedAtoms(v).some((n) => n.id !== partner && impliedUp(v, n.id) !== undefined);
+  while (waiting.length > 0) {
+    const next = Math.max(0, waiting.findIndex((d) => touched(d.atomId1, d.atomId2) || touched(d.atomId2, d.atomId1)));
+    const [bond] = waiting.splice(next, 1);
     const a = bond.atomId1;
     const b = bond.atomId2;
     if (inSmallRing(ed, a, b)) continue;
+    // A wavy bond at either end says that cis/trans is open.
+    const wavy = (v: number) =>
+      molecule
+        .getBondsForAtom(v)
+        .some((w) => w.chirality === BondChirality.EITHER && (ed.getStereoCentre(w.atomId1, w.atomId2) ?? v) === v);
+    if (wavy(a) || wavy(b)) continue;
     const subs = (x: number, partner: number) =>
       molecule
         .getConnectedAtoms(x)
@@ -339,8 +366,8 @@ function cisTransMarks(
     const onB = subs(b, a);
     if (!onA.length || !onB.length) continue;
     // Prefer substituent bonds that already carry a mark (conjugated systems share them).
-    const x = onA.find((n) => getUp(a, n) !== undefined) ?? onA[0];
-    const y = onB.find((n) => getUp(b, n) !== undefined) ?? onB[0];
+    const x = onA.find((n) => impliedUp(a, n) !== undefined) ?? onA[0];
+    const y = onB.find((n) => impliedUp(b, n) !== undefined) ?? onB[0];
     const pa = ed.getPosition(a)!;
     const pb = ed.getPosition(b)!;
     const side = (n: number) => {
@@ -353,14 +380,16 @@ function cisTransMarks(
     if (sx === 0 || sy === 0) continue; // drawn straight: no defined geometry
     const cis = sx === sy;
     // x "up" from a and y "up" from b on the same side means cis.
-    let ux = getUp(a, x);
-    let uy = getUp(b, y);
+    let ux = impliedUp(a, x);
+    let uy = impliedUp(b, y);
     if (ux === undefined && uy === undefined) ux = true;
     if (ux === undefined) ux = cis ? uy! : !uy!;
     if (uy === undefined) uy = cis ? ux : !ux;
     if ((ux === uy) !== cis) continue; // conflicting marks from a neighbouring double bond
     setUp(a, x, ux);
     setUp(b, y, uy);
+    if (onA.length === 2) partners.set(a, x);
+    if (onB.length === 2) partners.set(b, y);
   }
   // Written u then v: '/' means v is up relative to u.
   return (u, v) => getUp(u, v);
