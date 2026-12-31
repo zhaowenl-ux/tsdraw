@@ -10,7 +10,8 @@ import { ValenceProblem, maxValence, valenceProblems } from './valence';
 import { stereoHandedness } from './stereo';
 import { fragmentFor } from './expand';
 import { layoutOrganic, smallRings } from '../draw/OrganicLayout';
-import { adjacencyOf, gapSpot, hydrogenSpot } from './stereoHydrogen';
+import { adjacencyOf, gapSpot, hydrogenSpots } from './stereoHydrogen';
+import { fillBetween, fitToPair, shiftTo } from './ringFit';
 import { pointInPolygon, regularPolygon, ringCentreFromAnchor, ringRadius, distanceToSegment } from './geometry';
 import { Arrow, ArrowKind, MIN_ARROW_LENGTH, arrowName, distanceToArrow, isArrowKind } from './arrows';
 
@@ -89,6 +90,17 @@ type BondPlan =
 
 export function bondKey(a: number, b: number): string {
   return a < b ? `${a}-${b}` : `${b}-${a}`;
+}
+
+/** Where a new ring goes. */
+interface RingPlan {
+  vertices: Point2D[];
+  /** Vertices that are existing atoms: vertex index -> atom. */
+  shared: Map<number, number>;
+  /** The atom the ring hangs from by a new bond to vertex 0, if it does not share that atom. */
+  stem?: number;
+  /** New places of existing atoms that make room for the ring (the atoms it joins, with what hangs from them). */
+  moves?: Map<number, Point2D>;
 }
 
 /**
@@ -379,10 +391,8 @@ export class Editor {
       return [plan.from.id, plan.to.id].filter((id): id is number => id !== null);
     }
     if (tool.kind === 'ring') {
-      const { vertices, shared, stem } = this.ringLayout(p, tool.size, tool.ringKind);
-      const ids = vertices.map((v, i) => shared.get(i) ?? this.findAtomNear(v, this.bondLength * MERGE_FRACTION));
-      if (stem !== undefined) ids.push(stem);
-      return [...new Set(ids.filter((id): id is number => id !== undefined))];
+      const { shared, stem } = this.ringLayout(p, tool.size, tool.ringKind);
+      return [...new Set([...shared.values(), ...(stem !== undefined ? [stem] : [])])];
     }
     return [];
   }
@@ -822,7 +832,7 @@ export class Editor {
 
   /**
    * Existing atoms that atoms of a swung piece have landed on: piece atom -> existing atom.
-   * The pivot and the piece itself are ignored.
+   * The pivot, the piece itself and drawn hydrogens are ignored.
    */
   pieceContacts(ids: number[], pivotId: number): Map<number, number> {
     const inPiece = new Set([...ids, pivotId]);
@@ -835,7 +845,7 @@ export class Editor {
       let best: number | undefined;
       let bestDistance = tolerance;
       for (const [other, q] of this.positions) {
-        if (inPiece.has(other) || taken.has(other) || !this.molecule.hasAtom(other)) continue;
+        if (inPiece.has(other) || taken.has(other) || !this.molecule.hasAtom(other) || this.isDrawnHydrogen(other)) continue;
         const d = pos.distanceTo(q);
         if (d < bestDistance) {
           best = other;
@@ -848,6 +858,45 @@ export class Editor {
       }
     }
     return contacts;
+  }
+
+  /**
+   * Settle a swung piece where it is: atoms that landed on existing atoms join them. A ring is fitted to the atoms
+   * it joins as a whole, so it keeps its shape. Part of the action that created the piece (no undo step).
+   */
+  settlePiece(ids: number[], pivotId: number): void {
+    const contacts = this.pieceContacts(ids, pivotId);
+    if (contacts.size === 0) return;
+    const ring = this.ringThrough(ids, pivotId);
+    if (!ring) {
+      this.mergeContacts(contacts);
+      return;
+    }
+    const plan = this.fitRing(
+      {
+        vertices: ring.map((id) => this.positions.get(id)!),
+        shared: ring[0] === pivotId ? new Map([[0, pivotId]]) : new Map(),
+        stem: ring[0] === pivotId ? undefined : pivotId,
+      },
+      new Set(ids)
+    );
+    ring.forEach((id, i) => this.positions.set(id, plan.vertices[i]));
+    plan.moves?.forEach((p, id) => this.positions.set(id, p));
+    this.mergeContacts(new Map([...plan.shared].filter(([i, id]) => ring[i] !== id).map(([i, id]) => [ring[i], id])));
+    this.dropSpareHydrogens([...plan.shared.values()]);
+  }
+
+  /** The atoms of a new ring in order, starting at the pivot if the ring shares it; null if the piece is not one ring. */
+  private ringThrough(ids: number[], pivotId: number): number[] | null {
+    const piece = new Set(ids);
+    const next = (id: number) => this.molecule.getConnectedAtoms(id).map((a) => a.id).filter((n) => piece.has(n));
+    const start = next(pivotId).length === 2 ? pivotId : ids[0];
+    const ring = [start];
+    for (let at = next(start)[0]; at !== undefined; ) {
+      ring.push(at);
+      at = next(at).find((n) => !ring.includes(n)) as number;
+    }
+    return ring.length === ids.length + (start === pivotId ? 1 : 0) && ring.length > 2 ? ring : null;
   }
 
   /**
@@ -1149,9 +1198,10 @@ export class Editor {
         .map((b) => ({ a: b.atomId1, b: b.atomId2 })),
     };
     const rings = smallRings(adjacencyOf(sketch));
+    const spots = hydrogenSpots(sketch, [...held.values()].filter(placed), rings, this.bondLength);
     for (const [h, centre] of held) {
       if (!coords.has(centre)) continue;
-      const spot = hydrogenSpot(sketch, centre, rings, this.bondLength) ?? gapSpot(sketch, centre, this.bondLength);
+      const spot = spots.get(centre) ?? gapSpot(sketch, centre, this.bondLength);
       coords.set(h, spot);
       sketch.atoms.push({ id: h, x: spot.x, y: spot.y });
       sketch.bonds.push({ a: centre, b: h });
@@ -1715,12 +1765,8 @@ export class Editor {
     const atom = this.molecule.getAtom(atomId);
     if (!atom) return false;
     if (this.labels.has(atomId)) return true;
-    const bonds = this.molecule.getBondsForAtom(atomId);
-    if (bonds.length === 0) return false;
-    let used = 0;
-    for (const b of bonds) {
-      used += b.type === BondType.DOUBLE ? 2 : b.type === BondType.TRIPLE ? 3 : b.type === BondType.AROMATIC ? 1.5 : 1;
-    }
+    const used = this.bondOrderSum(atomId);
+    if (used === 0) return false;
     // A ring adds two bonds at the shared atom; in an aromatic or Kekulé ring one of them is double.
     const added = ringKind === 'single' ? 2 : 3;
     const max = maxValence(atom.element.symbol, atom.charge) ?? Infinity;
@@ -1741,11 +1787,7 @@ export class Editor {
    *   phenyl, biphenyl, phenyl ether.
    * - On a bond: fused onto it. Elsewhere: a free ring centred on p.
    */
-  private ringLayout(
-    p: Point2D,
-    size: number,
-    ringKind: RingKind = 'single'
-  ): { vertices: Point2D[]; shared: Map<number, number>; stem?: number } {
+  private ringLayout(p: Point2D, size: number, ringKind: RingKind = 'single'): RingPlan {
     const atomHit = this.hitAtom(p);
     const atomPos = atomHit !== undefined ? this.positions.get(atomHit) : undefined;
     if (atomHit !== undefined && atomPos) return this.ringAtAtom(atomHit, size, ringKind);
@@ -1754,21 +1796,171 @@ export class Editor {
     const fused = bond ? this.fusedRingLayout(bond, size) : undefined;
     if (fused) return fused;
 
-    return { vertices: regularPolygon(size, p, this.bondLength), shared: new Map() };
+    return this.fitRing({ vertices: regularPolygon(size, p, this.bondLength), shared: new Map() });
   }
 
   /**
-   * Ring that shares the bond with the molecule, placed on the side away from the atoms
-   * already attached to either end of the bond.
+   * Fit a laid-out ring to the existing atoms it lands on, keeping it regular. Moving only the vertices that
+   * landed on an atom would leave the ring distorted.
+   * - The ring is moved, turned and resized as a whole to meet the atom or bond it was placed on (`shared`, or
+   *   else what a ring placed in free space landed on).
+   * - Another atom it lands on, such as the methyl of toluene beside a five-membered ring fused onto the next bond,
+   *   is moved to the ring's corner together with whatever hangs from it. The largest part of the structure stays put.
+   * - Atoms that other rings hold in place stay, and the ring is closed evenly between them.
+   * `ignore`: atoms that are no obstacle (those of the ring itself while it is being settled).
    */
-  private fusedRingLayout(
-    bond: Bond,
-    size: number
-  ): { vertices: Point2D[]; shared: Map<number, number> } | undefined {
+  private fitRing(plan: RingPlan, ignore: Set<number> = new Set()): RingPlan {
+    const n = plan.vertices.length;
+    const stem = plan.stem !== undefined ? [plan.stem] : [];
+    /** Places of the existing atoms, as they will be. */
+    let places = new Map([...this.positions].filter(([id]) => this.molecule.hasAtom(id) && !ignore.has(id)));
+    const at = (id: number) => places.get(id)!;
+    let vertices = plan.vertices;
+    /** Existing atoms under the vertices, closest first, leaving out the vertices and atoms already joined. */
+    const landings = (joined: Map<number, number>): Array<[number, number]> => {
+      const skip = new Set([...joined.values(), ...stem]);
+      const found: Array<{ i: number; id: number; d: number }> = [];
+      for (const [id, q] of places) {
+        if (skip.has(id) || this.isDrawnHydrogen(id)) continue;
+        vertices.forEach((v, i) => {
+          const d = q.distanceTo(v);
+          if (d < this.bondLength * MERGE_FRACTION && !joined.has(i)) found.push({ i, id, d });
+        });
+      }
+      return found.sort((p, q) => p.d - q.d).map(({ i, id }) => [i, id]);
+    };
+    const nextTo = (i: number, j: number) => [1, n - 1].includes(Math.abs(i - j));
+
+    // What the ring is placed on: one atom, or two (the ends of a bond, if it landed on one).
+    const base = new Map(plan.shared);
+    if (base.size === 0 && stem.length === 0) {
+      const hits = landings(base);
+      const onBond = hits
+        .flatMap((h, k) => hits.slice(k + 1).map((g) => [h, g]))
+        .find(([h, g]) => nextTo(h[0], g[0]) && this.molecule.getBond(h[1], g[1]));
+      for (const [i, id] of onBond ?? hits.slice(0, 1)) base.set(i, id);
+    }
+    const place = () => {
+      const [first, second] = [...base];
+      if (second) vertices = fitToPair(vertices, first[0], at(first[1]), second[0], at(second[1]));
+      else if (first) vertices = shiftTo(vertices, first[0], at(first[1]));
+    };
+    place();
+
+    // Other atoms it lands on, one at a time, starting next to those already joined. Loose ones move to their corner,
+    // the others are fixed points of the ring.
+    let joined = new Map(base);
+    const loose = new Set<number>();
+    for (let hits = landings(joined); hits.length > 0; hits = landings(joined)) {
+      const [i, id] =
+        hits.find(([v, h]) => [...joined].some(([w, j]) => nextTo(v, w) && this.molecule.getBond(h, j))) ?? hits[0];
+      const branch = this.looseBranch(id, new Set([...joined.values(), ...stem]), ignore);
+      if (!branch && base.size < 2) {
+        // Tied to the structure: fit the ring to this atom too, and start over.
+        base.set(i, id);
+        places = new Map([...places].map(([a]) => [a, this.positions.get(a)!]));
+        place();
+        joined = new Map(base);
+        loose.clear();
+        continue;
+      }
+      joined.set(i, id);
+      if (branch) {
+        const [dx, dy] = [vertices[i].x - at(id).x, vertices[i].y - at(id).y];
+        for (const a of branch) places.set(a, new Point2D(at(a).x + dx, at(a).y + dy));
+        loose.add(i);
+      } else {
+        const fixed = new Map([...joined].filter(([v]) => !loose.has(v)).map(([v, a]) => [v, at(a)]));
+        const [v, w] = [...base.keys()];
+        const chord = Math.sin((Math.PI * Math.abs(v - w)) / n) / Math.sin(Math.PI / n);
+        vertices = fillBetween(vertices, fixed, at(base.get(v)!).distanceTo(at(base.get(w)!)) / chord);
+        // Atoms already moved to a corner follow it.
+        for (const l of loose) {
+          const a = joined.get(l)!;
+          const [dx, dy] = [vertices[l].x - at(a).x, vertices[l].y - at(a).y];
+          const others = new Set([...[...joined.values()].filter((o) => o !== a), ...stem]);
+          for (const o of this.looseBranch(a, others, ignore) ?? [a]) places.set(o, new Point2D(at(o).x + dx, at(o).y + dy));
+        }
+      }
+    }
+
+    // Keep the largest part of the structure where it was, and move the ring and the smaller parts instead.
+    const moves = new Map<number, Point2D>();
+    if (loose.size > 0) {
+      const piece = new Set([...joined.values(), ...stem].flatMap((id) => this.connectedPiece(id)));
+      ignore.forEach((id) => piece.delete(id));
+      const parts = new Map<string, { x: number; y: number; count: number }>();
+      for (const id of piece) {
+        const [x, y] = [at(id).x - this.positions.get(id)!.x, at(id).y - this.positions.get(id)!.y];
+        const key = `${x.toFixed(3)} ${y.toFixed(3)}`;
+        parts.set(key, { x, y, count: (parts.get(key)?.count ?? 0) + 1 });
+      }
+      const still = parts.get('0.000 0.000') ?? { x: 0, y: 0, count: 0 };
+      const main = [...parts.values()].reduce((p, q) => (q.count > p.count ? q : p), still);
+      for (const id of piece) {
+        const [p, old] = [new Point2D(at(id).x - main.x, at(id).y - main.y), this.positions.get(id)!];
+        if (p.distanceTo(old) > 1e-6) moves.set(id, p);
+      }
+      vertices = vertices.map((v) => new Point2D(v.x - main.x, v.y - main.y));
+    }
+    return { vertices, shared: joined, stem: plan.stem, moves };
+  }
+
+  /**
+   * An atom with everything that hangs from it, seen from the atoms a new ring has already joined (`core`), if it can
+   * move a little without distorting another ring; null if it is tied to the core by more than its own bonds.
+   */
+  private looseBranch(id: number, core: Set<number>, ignore: Set<number>): number[] | null {
+    const branch = [id];
+    for (let k = 0; k < branch.length; k++) {
+      for (const { id: next } of this.molecule.getConnectedAtoms(branch[k])) {
+        if (ignore.has(next) || branch.includes(next)) continue;
+        if (!core.has(next)) branch.push(next);
+        else if (k > 0) return null;
+      }
+    }
+    return branch;
+  }
+
+  /** A plain H drawn on another atom. New rings do not join it. */
+  private isDrawnHydrogen(id: number): boolean {
+    const atom = this.molecule.getAtom(id);
+    return atom?.element.symbol === 'H' && !this.labels.has(id) && this.molecule.getConnectedAtoms(id).length === 1;
+  }
+
+  /** Remove drawn hydrogens from atoms that a new ring gave too many bonds: the ring takes their place. */
+  private dropSpareHydrogens(ids: number[]): void {
+    for (const id of ids) {
+      const atom = this.molecule.getAtom(id);
+      if (!atom || this.labels.has(id)) continue;
+      const max = maxValence(atom.element.symbol, atom.charge) ?? Infinity;
+      for (const h of this.molecule.getConnectedAtoms(id)) {
+        if (Math.round(this.bondOrderSum(id)) <= max) break;
+        if (!this.isDrawnHydrogen(h.id) || h.isotope || h.charge !== 0) continue;
+        this.stereoCentres.delete(bondKey(id, h.id));
+        this.molecule.removeAtom(h.id);
+        this.positions.delete(h.id);
+      }
+    }
+  }
+
+  /** Bond orders at an atom added up (1.5 for an aromatic bond). */
+  private bondOrderSum(atomId: number): number {
+    let used = 0;
+    for (const b of this.molecule.getBondsForAtom(atomId)) {
+      used += b.type === BondType.DOUBLE ? 2 : b.type === BondType.TRIPLE ? 3 : b.type === BondType.AROMATIC ? 1.5 : 1;
+    }
+    return used;
+  }
+
+  /**
+   * Ring that shares the bond with the molecule, placed on the side without a ring if the bond is in one,
+   * else on the side away from the atoms already attached to either end of the bond.
+   */
+  private fusedRingLayout(bond: Bond, size: number): RingPlan | undefined {
     const a = this.positions.get(bond.atomId1);
     const b = this.positions.get(bond.atomId2);
     if (!a || !b) return undefined;
-    const L = this.bondLength;
     const mid = new Point2D((a.x + b.x) / 2, (a.y + b.y) / 2);
 
     let ox = 0;
@@ -1787,20 +1979,34 @@ export class Editor {
     const length = Math.max(a.distanceTo(b), 1e-9);
     let px = -(b.y - a.y) / length;
     let py = (b.x - a.x) / length;
-    if (px * ox + py * oy < 0) {
+    const [left, right] = this.ringSides(bond, mid, px, py);
+    if (left !== right ? left : px * ox + py * oy < 0) {
       px = -px;
       py = -py;
     }
-    const apothem = Math.sqrt(Math.max(0, ringRadius(size, L) ** 2 - (length / 2) ** 2));
+    // The ring is as large as the shared bond is long, so it stays regular on a bond that is not of standard length.
+    const apothem = length / (2 * Math.tan(Math.PI / size));
     const centre = new Point2D(mid.x + px * apothem, mid.y + py * apothem);
-    const vertices = regularPolygon(size, centre, L, Math.atan2(a.y - centre.y, a.x - centre.x));
+    const vertices = regularPolygon(size, centre, length, Math.atan2(a.y - centre.y, a.x - centre.x));
 
-    // Vertex 0 sits on atom a; the vertex nearest b is the other shared vertex.
-    let nearest = 1;
-    for (let i = 2; i < vertices.length; i++) {
-      if (vertices[i].distanceTo(b) < vertices[nearest].distanceTo(b)) nearest = i;
+    // Vertex 0 sits on atom a; the next or the last vertex is on b.
+    const last = vertices.length - 1;
+    const onB = vertices[1].distanceTo(b) < vertices[last].distanceTo(b) ? 1 : last;
+    return this.fitRing({ vertices, shared: new Map([[0, bond.atomId1], [onB, bond.atomId2]]) });
+  }
+
+  /** Whether a drawn ring (up to 8 atoms) with this bond lies on the side (px, py) of its middle, and on the other side. */
+  private ringSides(bond: Bond, middle: Point2D, px: number, py: number): [boolean, boolean] {
+    const sides: [boolean, boolean] = [false, false];
+    if (!this.isRingBond(bond.atomId1, bond.atomId2)) return sides;
+    const adjacency = new Map(this.molecule.getAtoms().map((a) => [a.id, this.molecule.getConnectedAtoms(a.id).map((n) => n.id)]));
+    for (const ring of smallRings(adjacency)) {
+      const k = ring.indexOf(bond.atomId1);
+      if (k < 0 || ![ring[(k + 1) % ring.length], ring[(k + ring.length - 1) % ring.length]].includes(bond.atomId2)) continue;
+      const centre = this.pieceCentre(ring);
+      sides[(centre.x - middle.x) * px + (centre.y - middle.y) * py > 0 ? 0 : 1] = true;
     }
-    return { vertices, shared: new Map([[0, bond.atomId1], [nearest, bond.atomId2]]) };
+    return sides;
   }
 
   /**
@@ -1813,7 +2019,7 @@ export class Editor {
     size: number,
     ringKind: RingKind,
     angle?: number
-  ): { vertices: Point2D[]; shared: Map<number, number>; stem?: number } {
+  ): RingPlan {
     const atomPos = this.positions.get(atomId)!;
     const stem = this.ringNeedsStem(atomId, ringKind);
     const theta = angle ?? this.bestRingAngle(atomId, size, stem);
@@ -1822,7 +2028,7 @@ export class Editor {
     const centre = ringCentreFromAnchor(size, first, new Point2D(first.x + u.x, first.y + u.y), this.bondLength);
     const start = Math.atan2(first.y - centre.y, first.x - centre.x);
     const vertices = regularPolygon(size, centre, this.bondLength, start);
-    return stem ? { vertices, shared: new Map(), stem: atomId } : { vertices, shared: new Map([[0, atomId]]) };
+    return this.fitRing(stem ? { vertices, shared: new Map(), stem: atomId } : { vertices, shared: new Map([[0, atomId]]) });
   }
 
   /** Draw a ring attached to atom `atomId` at `angle` (default: the best direction). One undo step. */
@@ -1839,13 +2045,9 @@ export class Editor {
   }
 
   /** Create a laid-out ring: new atoms, or existing atoms where it lands on them, and its bonds. */
-  private buildRing(
-    { vertices, shared, stem }: { vertices: Point2D[]; shared: Map<number, number>; stem?: number },
-    ringKind: RingKind
-  ): void {
-    const ids = vertices.map(
-      (v, i) => shared.get(i) ?? this.findAtomNear(v, this.bondLength * MERGE_FRACTION) ?? this.newAtom('C', v)
-    );
+  private buildRing({ vertices, shared, stem, moves }: RingPlan, ringKind: RingKind): void {
+    moves?.forEach((p, id) => this.positions.set(id, p));
+    const ids = vertices.map((v, i) => shared.get(i) ?? this.newAtom('C', v));
     if (stem !== undefined && !this.molecule.getBond(stem, ids[0])) {
       this.molecule.addBondBetween(stem, ids[0], BondType.SINGLE);
     }
@@ -1858,6 +2060,7 @@ export class Editor {
       else if (ringKind === 'kekule') type = i % 2 === 0 ? BondType.DOUBLE : BondType.SINGLE;
       this.molecule.addBondBetween(id, next, type);
     });
+    this.dropSpareHydrogens(stem !== undefined ? [...ids, stem] : ids);
 
     this.selection = null;
     this.pending = null;

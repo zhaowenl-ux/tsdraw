@@ -45,12 +45,17 @@ export function unevenAround(doc: Sketch, centre: number): boolean {
   return widestGap(doc, centre) > (100 * Math.PI) / 180;
 }
 
+/** What a hydrogen drawn inside a ring costs: more in a small ring, where it sits close to the bonds. */
+const insideRing = (size: number): number => (size <= 5 ? 1.5 : 1);
+/** What a stereocentre without room for its hydrogen counts for when orders are compared: worse than anything else. */
+const NO_ROOM = -100;
+
 /**
  * Where to draw the hydrogen of a stereocentre: in a gap between its bonds, clear of the other atoms and bonds,
  * and outside the rings if there is room there (steroids need some inside). A little shorter than a normal bond
  * where space is tight; null if there is no room.
  */
-export function hydrogenSpot(doc: Sketch, centre: number, rings: number[][], bondLength: number): Point2D | null {
+function hydrogenSpot(doc: Sketch, centre: number, rings: number[][], bondLength: number): { spot: Point2D; score: number } | null {
   const at = new Map(doc.atoms.map((a) => [a.id, a]));
   const c = at.get(centre)!;
   const angles = bondAngles(doc, centre);
@@ -62,7 +67,7 @@ export function hydrogenSpot(doc: Sketch, centre: number, rings: number[][], bon
       const t = from + gap * share;
       for (const length of [1, 0.85, 0.7]) {
         const spot = new Point2D(c.x + Math.cos(t) * length * bondLength, c.y + Math.sin(t) * length * bondLength);
-        const boxed = polygons.some((p) => pointInPolygon(spot, p));
+        const boxed = Math.max(0, ...polygons.filter((p) => pointInPolygon(spot, p)).map((p) => insideRing(p.length)));
         let clear = Infinity;
         for (const a of doc.atoms) if (a.id !== centre) clear = Math.min(clear, Math.hypot(a.x - spot.x, a.y - spot.y) / bondLength - 0.2);
         for (const b of doc.bonds) {
@@ -72,12 +77,48 @@ export function hydrogenSpot(doc: Sketch, centre: number, rings: number[][], bon
           if (crosses(new Point2D(c.x, c.y), spot, p, q)) clear = 0;
         }
         if (clear < 0.4) continue;
-        const score = Math.min(clear, 0.8) + gap / 10 - (share === 0.5 ? 0 : 0.05) - (1 - length) / 2 - (boxed ? 1 : 0);
+        const score = Math.min(clear, 0.8) + gap / 10 - (share === 0.5 ? 0 : 0.05) - (1 - length) / 2 - boxed;
         if (!best || score > best.score) best = { spot, score };
       }
     }
   });
-  return (best as { spot: Point2D } | null)?.spot ?? null;
+  return best;
+}
+
+/**
+ * Where to draw the hydrogens of several stereocentres (centre -> spot, null if there is no room).
+ * Neighbouring centres can compete for the same space: in steroids the H at C8 and the H at C14 both fit in the bay
+ * between rings B and D, but only one at a time. The centres are taken in the given order and with those in
+ * five-membered (or smaller) rings first, and the better result is kept: C14 gets the bay, and the H at C8 goes
+ * into a six-membered ring, where there is more room than in the five-membered one.
+ */
+export function hydrogenSpots(doc: Sketch, centres: number[], rings: number[][], bondLength: number): Map<number, Point2D | null> {
+  const tight = (id: number) => rings.some((r) => r.length <= 5 && r.includes(id));
+  const place = (order: number[]) => {
+    const sketch: Sketch = { atoms: [...doc.atoms], bonds: [...doc.bonds] };
+    let nextId = Math.max(0, ...doc.atoms.map((a) => a.id)) + 1;
+    let score = 0;
+    const spots = new Map<number, Point2D | null>();
+    for (const centre of order) {
+      const found = hydrogenSpot(sketch, centre, rings, bondLength);
+      spots.set(centre, found?.spot ?? null);
+      score += found?.score ?? NO_ROOM;
+      if (!found) continue;
+      const id = nextId++;
+      sketch.atoms.push({ id, x: found.spot.x, y: found.spot.y });
+      sketch.bonds.push({ a: centre, b: id });
+    }
+    return { spots, score };
+  };
+  const first = (chosen: (id: number) => boolean) => place([...centres.filter(chosen), ...centres.filter((c) => !chosen(c))]);
+  let best = place(centres);
+  const keep = (other: typeof best) => {
+    if (other.score > best.score + 1e-9) best = other;
+  };
+  keep(first(tight));
+  // Centres left without room get another chance, ahead of the others.
+  if ([...best.spots.values()].includes(null)) keep(first((c) => best.spots.get(c) === null));
+  return best.spots;
 }
 
 /** A short bond into the widest gap between an atom's bonds, for when no spot is clear. */

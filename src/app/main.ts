@@ -7,6 +7,7 @@ import { DrawingConfig } from '../draw/DrawingConfig';
 import { DrawingStyle } from '../draw/DrawingStyle';
 import { Point2D } from '../draw/Point2D';
 import { ArrowGrip, Editor, EditorDocument, Tool, describeTool } from './editor';
+import { TOOL_SHORTCUTS } from './shortcuts';
 import { periodicCell } from './periodicLayout';
 import { describeProblem } from './valence';
 import { toMolfile, toSmiles } from './export';
@@ -1398,33 +1399,13 @@ window.addEventListener('pointerup', (e) => {
   rotating = null;
   if (swinging) {
     // Releasing settles the piece (a held ring turns from grey to normal); atoms swung onto existing atoms join them.
-    if (swinging.moved) editor.mergeContacts(editor.pieceContacts(swinging.ids, swinging.pivot));
+    if (swinging.moved) editor.settlePiece(swinging.ids, swinging.pivot);
     swinging = null;
     redraw();
   }
 });
 
 // ---------- keyboard ----------
-
-/**
- * One-key tool shortcuts:
- * 1–3 single/double/triple bond, 4–8 four- to eight-membered ring,
- * 9 wedge (up) bond, 0 hashed (down) bond, a aromatic 5-ring, b benzene.
- */
-const TOOL_SHORTCUTS: Record<string, Tool> = {
-  '1': { kind: 'bond', type: BondType.SINGLE },
-  '2': { kind: 'bond', type: BondType.DOUBLE },
-  '3': { kind: 'bond', type: BondType.TRIPLE },
-  '4': { kind: 'ring', size: 4, ringKind: 'single' },
-  '5': { kind: 'ring', size: 5, ringKind: 'single' },
-  '6': { kind: 'ring', size: 6, ringKind: 'single' },
-  '7': { kind: 'ring', size: 7, ringKind: 'single' },
-  '8': { kind: 'ring', size: 8, ringKind: 'single' },
-  '9': { kind: 'bond', type: BondType.SINGLE, style: BondChirality.WEDGE },
-  '0': { kind: 'bond', type: BondType.SINGLE, style: BondChirality.HASH },
-  a: { kind: 'ring', size: 5, ringKind: 'aromatic' },
-  b: { kind: 'ring', size: 6, ringKind: 'aromatic' },
-};
 
 document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
@@ -1458,7 +1439,9 @@ document.addEventListener('keydown', (e) => {
   }
 
   // Single-key tool shortcuts (no Ctrl/Cmd/Alt): see TOOL_SHORTCUTS.
-  if (!mod && !e.altKey && !e.repeat) {
+  // In a drop-down list, letters jump to an entry instead.
+  const inList = target instanceof HTMLSelectElement && /^[a-z]$/.test(key);
+  if (!mod && !e.altKey && !e.repeat && !inList) {
     const shortcut = TOOL_SHORTCUTS[key];
     if (shortcut) {
       e.preventDefault();

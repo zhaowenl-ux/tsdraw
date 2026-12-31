@@ -33,14 +33,14 @@ const TUTORIAL = `
   <li><b>Draw a chain.</b> The single-bond tool is on at start. Click on the canvas, then keep clicking: each click adds the next bond. ${kbd('Esc')} ends the chain.</li>
   <li><b>Add a ring.</b> Press ${kbd('B')} for benzene (or ${kbd('4')}–${kbd('8')} for a 4- to 8-membered ring) and click an atom: the ring attaches to it. Keep the button held and drag to turn it; release to settle it.</li>
   <li><b>Change bonds.</b> Press ${kbd('2')} and click an existing bond to make it double, ${kbd('3')} for triple.</li>
-  <li><b>Change atoms.</b> Pick <b>O</b>, <b>N</b>, <b>S</b>, <b>P</b>, <b>H</b> (or <b>D</b>/<b>T</b>) or a halogen from the toolbar (or any element from the periodic table) and click an atom.</li>
+  <li><b>Change atoms.</b> Press ${kbd('O')} for oxygen or ${kbd('N')} for nitrogen and click an atom. Or pick <b>O</b>, <b>N</b>, <b>S</b>, <b>P</b>, <b>H</b> (or <b>D</b>/<b>T</b>) or a halogen from the toolbar (or any element from the periodic table).</li>
   <li><b>Fine-tune.</b> Right-click an atom to set its charge, isotope (¹³C, D, ¹⁸F…) or stereo (R, S, abs, &amp;1, or1); right-click a bond to change its order or make it a wedge, hash or wavy bond.</li>
   <li><b>Tidy up.</b> <b>Clean up</b> in the top bar straightens the layout. ${kbd('Ctrl+Z')} undoes anything.</li>
   <li><b>Take it with you.</b> ${kbd('Ctrl+C')} copies the drawing as a MOL file; <b>Save as</b> writes SMILES or MOL; <b>PNG</b> exports an image.</li>
 </ol>
 <h3 class="settings-heading help-gap">Handy tips</h3>
 <ul class="help-list">
-  <li>Every tool has a one-key shortcut: ${kbd('1')}–${kbd('3')} bonds, ${kbd('4')}–${kbd('8')} rings, ${kbd('9')} / ${kbd('0')} wedge / hashed bond, ${kbd('A')} aromatic 5-ring, ${kbd('B')} benzene.</li>
+  <li>Every tool has a one-key shortcut: ${kbd('1')}–${kbd('3')} bonds, ${kbd('4')}–${kbd('8')} rings, ${kbd('9')} / ${kbd('0')} wedge / hashed bond, ${kbd('A')} aromatic 5-ring, ${kbd('B')} benzene, and ${kbd('C')} ${kbd('O')} ${kbd('N')} ${kbd('H')} ${kbd('S')} ${kbd('P')} ${kbd('I')} ${kbd('F')} for those elements.</li>
   <li>Press and hold a toolbar button with a small ▾ to see more tools of that kind.</li>
   <li>Hold ${kbd('Shift')} while turning a ring or drawing an arrow to snap the angle.</li>
   <li>Use the <b>T</b> tool to type a group such as NO2, COOH or OMe on an atom; <b>Expand</b> turns it into real atoms.</li>
@@ -136,7 +136,7 @@ const TOPICS: Topic[] = [
   <li><b>Click empty space</b> to place a free ring.</li>
   <li><b>Press on or next to an atom</b> to attach a ring there. It is drawn grey while the button is held: drag to turn it around the atom (${kbd('Shift')}: 30° steps), release to settle it, ${kbd('Esc')} to take it back.</li>
   <li><b>Click a bond</b> to fuse a ring onto it.</li>
-  <li>Ring corners that land on existing atoms merge with them.</li>
+  <li>Ring corners that land on existing atoms merge with them. The ring keeps its shape: a side group that becomes part of it moves over a little, and an H drawn on an atom gives way when the ring needs its place.</li>
   <li><b>Aromatic ⇄ Kekulé</b>: the <b>Aromatic</b> button in the top bar draws aromatic rings (benzene, pyridine, pyrrole, thiophene, fused systems such as naphthalene or indole) with an inner circle; pressed again it shows <b>Kekulé</b> alternating double bonds. Rings are recognised by the Hückel 4n + 2 rule, from Kekulé or aromatic bonds alike. Only the drawing changes: SMILES and MOL files are always written in Kekulé form, as the FDA guide asks. The choice is remembered (also in File › Settings › Drawing).</li>
 </ul>`,
   },
@@ -145,7 +145,7 @@ const TOPICS: Topic[] = [
     title: 'Atoms and labels',
     html: `
 <ul class="help-list">
-  <li><b>O</b>, <b>N</b>, <b>S</b>, <b>P</b>, the hydrogen button (hold it for deuterium D and tritium T) and the halogen button (hold it for F, Cl, Br, I) set the atom tool. Click empty space to add the atom, or an atom to change its element.</li>
+  <li><b>O</b>, <b>N</b>, <b>S</b>, <b>P</b>, the hydrogen button (hold it for deuterium D and tritium T) and the halogen button (hold it for F, Cl, Br, I) set the atom tool. So do the keys ${kbd('C')} ${kbd('O')} ${kbd('N')} ${kbd('H')} ${kbd('S')} ${kbd('P')} ${kbd('I')} ${kbd('F')}. Click empty space to add the atom, or an atom to change its element.</li>
   <li>The <b>periodic table</b> button opens every element.</li>
   <li>The <b>T</b> (text) tool writes a group on an atom: NO2, COOH, CF3, OMe, … ${kbd('Enter')} applies, ${kbd('Esc')} cancels.</li>
   <li><b>Expand</b> (top bar, or Structure › Expand labels) turns those labels into atoms and bonds — the selected ones, or all.</li>
@@ -237,6 +237,8 @@ const TOPICS: Topic[] = [
   <tr><td>${kbd('0')}</td><td>Hashed bond (down)</td></tr>
   <tr><td>${kbd('A')}</td><td>Aromatic 5-membered ring</td></tr>
   <tr><td>${kbd('B')}</td><td>Benzene</td></tr>
+  <tr><td>${kbd('C')} ${kbd('O')} ${kbd('N')} ${kbd('H')}</td><td>Carbon, oxygen, nitrogen, hydrogen</td></tr>
+  <tr><td>${kbd('S')} ${kbd('P')} ${kbd('I')} ${kbd('F')}</td><td>Sulfur, phosphorus, iodine, fluorine</td></tr>
   <tr><th colspan="2">Editing</th></tr>
   <tr><td>${kbd('Ctrl+Z')}</td><td>Undo</td></tr>
   <tr><td>${kbd('Ctrl+Y')} / ${kbd('Ctrl+Shift+Z')}</td><td>Redo</td></tr>

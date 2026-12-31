@@ -5,7 +5,7 @@ import { layoutOrganic, smallRings } from '../draw/OrganicLayout';
 import { Point2D } from '../draw/Point2D';
 import { Editor, EditorDocument } from './editor';
 import { LONE_PAIR_CENTRES, tetrahedral } from './export';
-import { adjacencyOf, hydrogenSpot, unevenAround, widestGap } from './stereoHydrogen';
+import { adjacencyOf, hydrogenSpots, unevenAround, widestGap } from './stereoHydrogen';
 import { bondKey } from '../core/Kekule';
 import { labelAnchorElement } from './labels';
 
@@ -255,6 +255,15 @@ export function parseSmiles(smiles: string, bondLength: number): ParsedDocument 
 
   // Stereocentres: a wedge (or hash) on one bond, whichever gives the written @/@@.
   const rings = smallRings(adjacencyOf(doc));
+  // Only ring bonds and bonds to other stereocentres at a centre with one H: that hydrogen is drawn and takes the
+  // wedge. Bridgeheads keep their wedge on the bridge.
+  const drawsHydrogen = (i: number): boolean =>
+    atoms[i].chiral !== '' &&
+    atoms[i].hCount === 1 &&
+    atoms[i].order.length === 3 &&
+    atoms[i].order.every((n) => atoms[n].chiral || inRing(bonds, i, n)) &&
+    !isBridgehead(i + 1, rings);
+  const spots = hydrogenSpots(doc, atoms.map((_, i) => i + 1).filter((id) => drawsHydrogen(id - 1)), rings, bondLength);
   for (let i = 0; i < atoms.length; i++) {
     const atom = atoms[i];
     if (!atom.chiral) continue;
@@ -269,19 +278,14 @@ export function parseSmiles(smiles: string, bondLength: number): ParsedDocument 
       n > atoms.length
         ? -1 // the hydrogen drawn for this centre
         : (atoms[n - 1].chiral ? 10 : 0) + (inRing(bonds, centre - 1, n - 1) ? 5 : 0) + atoms[n - 1].order.length;
-    // Only ring bonds and bonds to other stereocentres left: draw the hydrogen and put the wedge on it.
-    // Bridgeheads keep their wedge on the bridge.
-    const crowded = order.every((n) => atoms[n - 1].chiral || inRing(bonds, centre - 1, n - 1));
-    if (h === 1 && !lonePair && crowded && !isBridgehead(centre, rings)) {
-      const at = hydrogenSpot(doc, centre, rings, bondLength);
-      if (at) {
-        const id = doc.atoms.length + 1;
-        doc.atoms.push({ id, symbol: 'H', charge: 0, x: at.x, y: at.y });
-        doc.bonds.push({ a: centre, b: id, type: BondType.SINGLE, chirality: BondChirality.NONE, stereoCentre: null });
-        order = [...order];
-        order.splice(atom.hasPrevious ? 1 : 0, 0, id);
-        h = 0;
-      }
+    const at = spots.get(centre);
+    if (at) {
+      const id = doc.atoms.length + 1;
+      doc.atoms.push({ id, symbol: 'H', charge: 0, x: at.x, y: at.y });
+      doc.bonds.push({ a: centre, b: id, type: BondType.SINGLE, chirality: BondChirality.NONE, stereoCentre: null });
+      order = [...order];
+      order.splice(atom.hasPrevious ? 1 : 0, 0, id);
+      h = 0;
     }
     const candidates = [...order].sort((p, q) => score(p) - score(q));
     for (const n of candidates) {

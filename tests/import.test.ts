@@ -7,6 +7,8 @@ import { BondChirality, BondType } from '../src/core/Bond';
 import { CoordinateGenerator } from '../src/draw/CoordinateGenerator';
 import { DrawingConfig } from '../src/draw/DrawingConfig';
 import { smallRings } from '../src/draw/OrganicLayout';
+import { adjacencyOf } from '../src/app/stereoHydrogen';
+import { pointInPolygon } from '../src/app/geometry';
 
 /*
  * Paste was also checked against RDKit on 63 molecules (stereocentres, E/Z, tautomers like
@@ -123,6 +125,30 @@ describe('stereo drawn the way IUPAC recommends', () => {
     for (const h of drawn) {
       const nearest = Math.min(...doc.atoms.filter((a) => a !== h).map((a) => Math.hypot(a.x - h.x, a.y - h.y)));
       expect(nearest).toBeGreaterThan(15);
+    }
+  });
+
+  it('keeps the H at C14 of steroids out of the five-membered ring, also after clean up', () => {
+    const steroids = {
+      testosterone: 'C[C@]12CC[C@H]3[C@H]([C@@H]1CC[C@@H]2O)CCC4=CC(=O)CC[C@]34C',
+      hydrocortisone: 'C[C@]12C[C@@H]([C@H]3[C@H]([C@@H]1CC[C@@]2(C(=O)CO)O)CCC4=CC(=O)CC[C@]34C)O',
+      estradiol: 'C[C@]12CC[C@H]3[C@H]([C@@H]1CC[C@@H]2O)CCC4=C3C=CC(=C4)O',
+    };
+    for (const [name, text] of Object.entries(steroids)) {
+      const ed = new Editor(30);
+      ed.insertDocument(parseSmiles(text, 30), new Point2D(300, 300));
+      const smiles = toSmiles(ed).text;
+      for (const step of ['pasted', 'cleaned up']) {
+        if (step === 'cleaned up') ed.relayout(new CoordinateGenerator(new DrawingConfig({ bondLength: 30 })));
+        const doc = ed.getDocument();
+        const at = new Map(doc.atoms.map((a) => [a.id, new Point2D(a.x, a.y)]));
+        const five = smallRings(adjacencyOf(doc)).filter((r) => r.length === 5);
+        const drawn = doc.atoms.filter((a) => a.symbol === 'H');
+        expect(five.length, name).toBe(1);
+        expect(drawn.length, name).toBe(3);
+        for (const h of drawn) expect(pointInPolygon(at.get(h.id)!, five[0].map((id) => at.get(id)!)), `${name} ${step}`).toBe(false);
+      }
+      expect(toSmiles(ed).text, name).toBe(smiles);
     }
   });
 
