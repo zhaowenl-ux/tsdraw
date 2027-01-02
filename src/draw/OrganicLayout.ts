@@ -5,6 +5,7 @@ import {
   CisTrans, RingDrawing, RingSystem, crosses, findLargeRings, insidePolygon, joinRings, largeRingSystems, layoutLargeRings,
 } from './LargeRingLayout';
 import { BridgedDrawing, hasBridge, layoutBridgedRings } from './BridgedRingLayout';
+import { ChainContext, chainFaults, untangleChains } from './UntangleChains';
 
 /**
  * Skeletal 2D layout for organic molecules.
@@ -20,6 +21,9 @@ import { BridgedDrawing, hasBridge, layoutBridgedRings } from './BridgedRingLayo
  *    their ideal value (180 for a triple bond, otherwise 120 or 109.5), and non-bonded atoms
  *    closer than REPULSION_RADIUS are pushed apart. Starting from polygons, this only fixes
  *    the small errors left by chain placement.
+ * 4. Untangling. Where bonds of different branches still cross, atoms collide or a group lies in a ring,
+ *    UntangleChains.ts turns branches around single bonds, and the drawing is relaxed again. Other drawings
+ *    are left as they are.
  */
 
 const MAX_RING_SIZE = 8;
@@ -34,6 +38,8 @@ const DIRECTION_STEP = Math.PI / 12;
 /** Placement cost of putting a group inside a ring, in clashes: a crowded spot outside is still better. */
 const INSIDE_RING_COST = 1.2;
 const RELAX_STEPS = 600;
+/** Times that crossed branches are turned and the drawing relaxed again. */
+const UNTANGLE_CHAIN_ROUNDS = 3;
 const TWO_PI = 2 * Math.PI;
 
 /** Ideal angle between two bonds on an atom with the given number of neighbours. */
@@ -176,18 +182,95 @@ export function layoutOrganic(
     untangleSideGroups(system, adjacency, placed, bondLength, rings, new Set(doubleBonds));
   }
 
-  relax(
-    bonds.map((b) => [b.atomId1, b.atomId2] as [number, number]),
+  const settle = (points: Map<number, Point2D>): void => {
+    relax(
+      bonds.map((b) => [b.atomId1, b.atomId2] as [number, number]),
+      adjacency,
+      linearAtoms,
+      points,
+      bondLength,
+      chainAtoms,
+      systemOf
+    );
+    // The relaxation only nudges atoms, but check again so a double bond can never come out flipped.
+    keepDoubleBondGeometry(flippable, points);
+  };
+  const before = new Map(placed);
+  settle(placed);
+
+  // Where branches still cross or collide, turn them and settle again; keep that only if it is clearer.
+  const context: ChainContext = {
     adjacency,
-    linearAtoms,
-    placed,
     bondLength,
-    chainAtoms,
-    systemOf
-  );
-  // The relaxation only nudges atoms, but check again so a double bond can never come out flipped.
-  keepDoubleBondGeometry(flippable, placed);
+    linearAtoms,
+    rings: [...rings, ...largeRings],
+    doubles: bonds.filter((b) => b.type === BondType.DOUBLE).map((b) => [b.atomId1, b.atomId2]),
+  };
+  const pieces = piecesOf(atoms.map((atom) => atom.id), adjacency);
+  const faults = pieces.map((piece) => chainFaults(piece, placed, context));
+  let from = before;
+  for (let round = 0; round < UNTANGLE_CHAIN_ROUNDS && faults.some((n) => n > 0); round++) {
+    const turned = new Map(from);
+    pieces.forEach((piece, i) => {
+      if (faults[i] > 0) untangleChains(piece, turned, context);
+    });
+    keepDoubleBondGeometry(flippable, turned);
+    spreadPieces(pieces, turned, bondLength);
+    settle(turned);
+    let better = false;
+    pieces.forEach((piece, i) => {
+      const left = faults[i] > 0 ? chainFaults(piece, turned, context) : 0;
+      if (left >= faults[i]) return;
+      faults[i] = left;
+      better = true;
+      piece.forEach((id) => placed.set(id, turned.get(id)!));
+    });
+    if (!better) break;
+    from = placed;
+  }
+  if (piecesOverlap(pieces, placed, bondLength)) spreadPieces(pieces, placed, bondLength);
   return placed;
+}
+
+// ---------- separate pieces ----------
+
+/** The atoms of each molecule in the drawing, in the order they are placed. */
+function piecesOf(atoms: number[], adjacency: Map<number, number[]>): number[][] {
+  const seen = new Set<number>();
+  const pieces: number[][] = [];
+  for (const id of atoms) {
+    if (seen.has(id)) continue;
+    const piece = collectComponent(id, adjacency);
+    piece.forEach((other) => seen.add(other));
+    pieces.push(piece);
+  }
+  return pieces;
+}
+
+/** Left and right end of a piece. */
+function extent(piece: number[], placed: Map<number, Point2D>): [number, number] {
+  const xs = piece.map((id) => placed.get(id)!.x);
+  return [Math.min(...xs), Math.max(...xs)];
+}
+
+/** Whether an atom of one piece comes as close to another piece as a bonded atom would. */
+function piecesOverlap(pieces: number[][], placed: Map<number, Point2D>, bondLength: number): boolean {
+  return pieces.some((piece, i) =>
+    pieces.slice(i + 1).some((other) =>
+      piece.some((a) => other.some((b) => placed.get(a)!.distanceTo(placed.get(b)!) < bondLength))
+    )
+  );
+}
+
+/** Move pieces to the right, where needed, so that each starts after the one before it ends. */
+function spreadPieces(pieces: number[][], placed: Map<number, Point2D>, bondLength: number): void {
+  let end = -Infinity;
+  for (const piece of pieces) {
+    const [left, right] = extent(piece, placed);
+    const shift = left < end + bondLength ? end + 2 * bondLength - left : 0;
+    if (shift > 0) for (const id of piece) placed.set(id, new Point2D(placed.get(id)!.x + shift, placed.get(id)!.y));
+    end = Math.max(end, right + shift);
+  }
 }
 
 // ---------- cis/trans (Z/E) of double bonds ----------
@@ -868,11 +951,11 @@ function placeBreadthFirst(
         const before = members.length;
         attachRingAtAtom(ring, id, bondLength, placed, members, angle);
         usedRings.add(ring);
-        // Beside a large ring, rings fused to this one grow away from it, not from the middle of the molecule:
-        // the middle can lie past the far side and fold them over each other.
-        const ringAtoms = systemOf.size > 0 ? members.splice(before) : members;
+        // Rings joined to this one grow away from it, not from the middle of the molecule: the middle can lie
+        // past the far side and fold them over each other.
+        const ringAtoms = members.splice(before);
         growRingSystems(rings, usedRings, bondLength, placed, ringAtoms);
-        if (ringAtoms !== members) members.push(...ringAtoms);
+        members.push(...ringAtoms);
         queue.push(...members.slice(before));
       }
     }
