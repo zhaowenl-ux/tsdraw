@@ -2,8 +2,9 @@ import { Molecule } from '../core/Molecule';
 import { BondType } from '../core/Bond';
 import { Point2D } from './Point2D';
 import {
-  CisTrans, RingDrawing, RingSystem, crosses, findLargeRings, insidePolygon, largeRingSystems, layoutLargeRings,
+  CisTrans, RingDrawing, RingSystem, crosses, findLargeRings, insidePolygon, joinRings, largeRingSystems, layoutLargeRings,
 } from './LargeRingLayout';
+import { BridgedDrawing, hasBridge, layoutBridgedRings } from './BridgedRingLayout';
 
 /**
  * Skeletal 2D layout for organic molecules.
@@ -11,7 +12,8 @@ import {
  * 1. Rings. Small rings (up to MAX_RING_SIZE atoms) are found and drawn as regular polygons
  *    of bond-length sides. The first ring is placed at the origin of its component, and each
  *    further ring is fused onto a bond it shares with placed atoms, or attached at one atom.
- *    A ring system with a larger ring in it is drawn as a whole by LargeRingLayout.ts.
+ *    A ring system with a larger ring in it is drawn as a whole by LargeRingLayout.ts, and one with
+ *    bridges, or whose polygons do not close, by BridgedRingLayout.ts.
  * 2. Chains. Remaining atoms are placed breadth-first. Each new atom sits one bond length
  *    from its parent, in the free direction that avoids overlaps and keeps the bonds spread.
  * 3. Relaxation. Gradient descent on a small energy: bonds want the bond length, angles want
@@ -118,13 +120,21 @@ export function layoutOrganic(
     ...cisTrans,
   ];
   const systems: DrawnSystem[] = [];
+  const complete = joinRings(independentRings(adjacency));
   const largeRings = findLargeRings(adjacency, rings, chainAtoms, MAX_RING_SIZE);
   for (const system of largeRingSystems(rings, largeRings)) {
-    const drawn = layoutLargeRings(system, adjacency, bondLength, linearAtoms, geometry, (joined) =>
-      drawSmallRings(joined, adjacency, linearAtoms, bondLength)
+    const drawn = layoutLargeRings(system, adjacency, bondLength, linearAtoms, geometry, (small) =>
+      drawBridgedRings(joinedWith(small[0], complete), small, adjacency, linearAtoms, bondLength)?.atoms ??
+      drawSmallRings(small, adjacency, linearAtoms, bondLength)
     );
     if (drawn) systems.push({ ...system, drawn });
   }
+  for (const joined of complete) {
+    if (joined.length < 2 || systems.some((system) => system.atoms.has(joined[0][0]))) continue;
+    const drawn = drawBridgedRings(joined, rings, adjacency, linearAtoms, bondLength);
+    if (drawn) systems.push({ atoms: new Set(joined.flat()), small: joined, large: [], drawn, bridged: true });
+  }
+  systems.sort((p, q) => q.atoms.size - p.atoms.size);
   const systemOf = new Map<number, DrawnSystem>();
   for (const system of systems) for (const id of system.atoms) systemOf.set(id, system);
 
@@ -139,7 +149,7 @@ export function layoutOrganic(
 
     const componentRings = rings.filter((ring) => inComponent.has(ring[0]));
     const usedRings = new Set<number[]>();
-    const main = systems.find((system) => inComponent.has(system.large[0][0]));
+    const main = systems.find((system) => inComponent.has(system.small[0]?.[0] ?? system.large[0][0]));
     if (main) {
       const left = Math.min(...[...main.drawn.atoms.values()].map((p) => p.x));
       placeSystem(main, (p) => new Point2D(p.x - left + originX, p.y), placed, members, sides);
@@ -382,6 +392,32 @@ export function smallRings(adjacency: Map<number, number[]>): number[][] {
   return selectRings(findCycles(adjacency));
 }
 
+/**
+ * As many of the smallest rings as the graph has independent ones. smallRings leaves out a ring whose bonds
+ * all lie in other rings, like the middle one of triphenylene.
+ */
+function independentRings(adjacency: Map<number, number[]>): number[][] {
+  const bondIndex = new Map<string, number>();
+  for (const [a, near] of adjacency) for (const b of near) if (a < b) bondIndex.set(edgeKey(a, b), bondIndex.size);
+  const reduced = new Map<number, bigint>(); // sums of kept rings (as sets of bonds), by their highest bond
+  const kept: number[][] = [];
+  for (const ring of findCycles(adjacency).sort((a, b) => a.length - b.length)) {
+    let bonds = 0n;
+    ring.forEach((id, i) => (bonds |= 1n << BigInt(bondIndex.get(edgeKey(id, ring[(i + 1) % ring.length]))!)));
+    while (bonds > 0n) {
+      const highest = bonds.toString(2).length - 1;
+      const other = reduced.get(highest);
+      if (other === undefined) {
+        reduced.set(highest, bonds);
+        kept.push(ring);
+        break;
+      }
+      bonds ^= other;
+    }
+  }
+  return kept;
+}
+
 function edgeKey(a: number, b: number): string {
   return a < b ? `${a}-${b}` : `${b}-${a}`;
 }
@@ -535,6 +571,8 @@ function attachRingAtAtom(
 /** A ring system with a large ring, drawn around its own origin. */
 interface DrawnSystem extends RingSystem {
   drawn: RingDrawing;
+  /** Drawn by BridgedRingLayout.ts: its bonds are uneven on purpose, so the relaxation leaves its shape alone. */
+  bridged?: boolean;
 }
 
 /** Joined small rings on their own: polygons, then any atom those leave out, relaxed if they do not fit. */
@@ -556,6 +594,31 @@ function drawSmallRings(
   const crowded = points.some((p, i) => points.slice(i + 1).some((q) => p.distanceTo(q) < COLLISION_RADIUS * bondLength));
   if (uneven || crowded) relax(pairs, inside, linearAtoms, placed, bondLength);
   return placed;
+}
+
+/** The group of joined rings that has this ring's atoms. */
+function joinedWith(ring: number[], groups: number[][][]): number[][] {
+  return groups.find((group) => group.some((other) => other.includes(ring[0])))!;
+}
+
+/**
+ * Joined small rings that do not fit together as polygons, drawn as a whole; null for rings that do fit.
+ * `rings` are those that the rest of the layout goes by.
+ */
+function drawBridgedRings(
+  joined: number[][],
+  rings: number[][],
+  adjacency: Map<number, number[]>,
+  linearAtoms: Set<number>,
+  bondLength: number
+): BridgedDrawing | null {
+  const atoms = new Set(joined.flat());
+  const own = rings.filter((ring) => atoms.has(ring[0]));
+  const used = new Set<number[]>();
+  placeRings(own, bondLength, 0, new Map(), [], used);
+  if (used.size === joined.length && !hasBridge(joined)) return null;
+  const plain = drawSmallRings(own, adjacency, linearAtoms, bondLength);
+  return layoutBridgedRings([...atoms], adjacency, bondLength, plain, independentRings);
 }
 
 /**
@@ -945,6 +1008,15 @@ function relax(
   };
   const idealPairs = neighbourIdx.map((nb, j) => nb.map((i) => nb.map((k) => (i === k ? 0 : angleAt(j, i, k)))));
 
+  // The same goes for the distances within a bridged ring system.
+  const inBridged = (i: number, j: number): boolean => {
+    const system = systemOf.get(ids[i]);
+    return system?.bridged === true && system === systemOf.get(ids[j]);
+  };
+  const restLength = bondIdx.map(([i, j]) => (inBridged(i, j) ? Math.hypot(x[i] - x[j], y[i] - y[j]) : bondLength));
+  const free = new Uint8Array(n * n);
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) free[i * n + j] = bonded[i * n + j] || inBridged(i, j) ? 0 : 1;
+
   const L = bondLength;
   const kAngle = 0.5 * L * L;
   const repelDistance = REPULSION_RADIUS * L;
@@ -957,11 +1029,11 @@ function relax(
     gy.fill(0);
 
     // Bond length: E = (d - L)^2
-    for (const [i, j] of bondIdx) {
+    for (const [bond, [i, j]] of bondIdx.entries()) {
       const dx = x[j] - x[i];
       const dy = y[j] - y[i];
       const d = Math.max(Math.hypot(dx, dy), 1e-9);
-      const f = (2 * (d - L)) / d;
+      const f = (2 * (d - restLength[bond])) / d;
       gx[i] -= f * dx;
       gy[i] -= f * dy;
       gx[j] += f * dx;
@@ -1004,7 +1076,7 @@ function relax(
     // Non-bonded repulsion: E = w * (D - d)^2 for d < D
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
-        if (bonded[i * n + j]) continue;
+        if (!free[i * n + j]) continue;
         const dx = x[j] - x[i];
         const dy = y[j] - y[i];
         const d = Math.hypot(dx, dy);

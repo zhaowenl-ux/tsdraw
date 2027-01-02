@@ -138,7 +138,8 @@ export function largeRingSystems(small: number[][], large: number[][]): RingSyst
     .sort((p, q) => q.atoms.size - p.atoms.size);
 }
 
-function joinRings(rings: number[][]): number[][][] {
+/** Group rings that share atoms. */
+export function joinRings(rings: number[][]): number[][][] {
   let groups: Array<{ atoms: Set<number>; rings: number[][] }> = [];
   for (const ring of rings) {
     const touching = groups.filter((g) => ring.some((id) => g.atoms.has(id)));
