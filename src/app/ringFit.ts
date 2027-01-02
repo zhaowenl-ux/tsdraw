@@ -61,3 +61,16 @@ export function fillBetween(points: Point2D[], fixed: Map<number, Point2D>, side
   });
   return out;
 }
+
+/** How far the corners of a ring are from those of a regular polygon: the largest difference in angle, in radians. */
+export function ringBend(points: Point2D[]): number {
+  const n = points.length;
+  const regular = Math.PI - (2 * Math.PI) / n;
+  return Math.max(
+    ...points.map((p, i) => {
+      const [q, r] = [points[(i + n - 1) % n], points[(i + 1) % n]];
+      const [ax, ay, bx, by] = [q.x - p.x, q.y - p.y, r.x - p.x, r.y - p.y];
+      return Math.abs(Math.atan2(Math.abs(ax * by - ay * bx), ax * bx + ay * by) - regular);
+    })
+  );
+}

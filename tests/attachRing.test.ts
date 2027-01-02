@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Editor } from '../src/app/editor';
 import { parseSmiles } from '../src/app/import';
-import { fillBetween } from '../src/app/ringFit';
+import { fillBetween, ringBend } from '../src/app/ringFit';
 import { regularPolygon } from '../src/app/geometry';
 import { Point2D } from '../src/draw/Point2D';
 
@@ -135,6 +135,28 @@ describe('a ring attached to a structure keeps its shape', () => {
     const [corners] = newRings(ed, before, 6);
     expectRegular(corners, 'settled');
     expect(ed.getPosition(2)!.distanceTo(P(130, 100))).toBeLessThan(1e-9);
+  });
+
+  it('goes to the side of a cage where it fits, without tying atoms of the structure together', () => {
+    const cases: Array<[string, string, number, number[]]> = [
+      ['pinene, bond', 'CC1=CCC2CC1C2(C)C', 5, [4, 5]],
+      ['pinene, atom', 'CC1=CCC2CC1C2(C)C', 5, [5]],
+      ['tricyclohexane, bond', 'C1CC2C3C(C1)C23', 6, [4, 6]],
+      ['cage, bond', 'C1C2CC3C1C1CC2CC3C1', 6, [1, 7]],
+    ];
+    for (const [name, smiles, size, on] of cases) {
+      const { ed, id, at } = pasted(smiles);
+      const old = new Map([...ed.atomIds()].map((k) => [k, ed.getPosition(k)!]));
+      const bonded = (a: number, b: number) => Boolean(ed.getMolecule().getBond(a, b));
+      const before = new Set([...old.keys()].flatMap((a) => [...old.keys()].filter((b) => a < b && bonded(a, b)).map((b) => `${a}-${b}`)));
+      const click = on.length === 2 ? middle(at(on[0]), at(on[1])) : at(on[0]);
+      const corners = ed.ringPreview(click, size);
+      expect(ringBend(corners), name).toBeLessThan(Math.PI / 12);
+      ed.applyTool(ring(size), click);
+      expect(ed.getMolecule().hasAtom(id(on[0]))).toBe(true);
+      expect(ed.atomCount(), name).toBeGreaterThan(old.size);
+      for (const a of old.keys()) for (const b of old.keys()) if (a < b && bonded(a, b)) expect(before.has(`${a}-${b}`), `${name}: ${a}-${b}`).toBe(true);
+    }
   });
 });
 

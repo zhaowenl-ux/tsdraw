@@ -136,7 +136,7 @@ const TOPICS: Topic[] = [
   <li><b>Click empty space</b> to place a free ring.</li>
   <li><b>Press on or next to an atom</b> to attach a ring there. It is drawn grey while the button is held: drag to turn it around the atom (${kbd('Shift')}: 30° steps), release to settle it, ${kbd('Esc')} to take it back.</li>
   <li><b>Click a bond</b> to fuse a ring onto it.</li>
-  <li>Ring corners that land on existing atoms merge with them. The ring keeps its shape: a side group that becomes part of it moves over a little, and an H drawn on an atom gives way when the ring needs its place.</li>
+  <li>Ring corners that land on existing atoms merge with them. The ring keeps its shape: a side group that becomes part of it moves over a little, and an H drawn on an atom gives way when the ring needs its place. On a cage or another crowded spot, the ring goes to the side where it fits without being bent.</li>
   <li><b>Aromatic ⇄ Kekulé</b>: the <b>Aromatic</b> button in the top bar draws aromatic rings (benzene, pyridine, pyrrole, thiophene, fused systems such as naphthalene or indole) with an inner circle; pressed again it shows <b>Kekulé</b> alternating double bonds. Rings are recognised by the Hückel 4n + 2 rule, from Kekulé or aromatic bonds alike. Only the drawing changes: SMILES and MOL files are always written in Kekulé form, as the FDA guide asks. The choice is remembered (also in File › Settings › Drawing).</li>
 </ul>`,
   },

@@ -11,7 +11,7 @@ import { stereoHandedness } from './stereo';
 import { fragmentFor } from './expand';
 import { layoutOrganic, smallRings } from '../draw/OrganicLayout';
 import { adjacencyOf, gapSpot, hydrogenSpots } from './stereoHydrogen';
-import { fillBetween, fitToPair, shiftTo } from './ringFit';
+import { fillBetween, fitToPair, ringBend, shiftTo } from './ringFit';
 import { pointInPolygon, regularPolygon, ringCentreFromAnchor, ringRadius, distanceToSegment } from './geometry';
 import { Arrow, ArrowKind, MIN_ARROW_LENGTH, arrowName, distanceToArrow, isArrowKind } from './arrows';
 
@@ -91,6 +91,9 @@ type BondPlan =
 export function bondKey(a: number, b: number): string {
   return a < b ? `${a}-${b}` : `${b}-${a}`;
 }
+
+/** A new ring bent more than this (radians, at any corner) looks distorted. */
+const MAX_RING_BEND = Math.PI / 12;
 
 /** Where a new ring goes. */
 interface RingPlan {
@@ -1685,7 +1688,7 @@ export class Editor {
    * - keeps the new ring atoms clear of the atoms already drawn and its bonds from crossing existing ones.
    * With no other bonds the ring sits above the atom.
    */
-  private bestRingAngle(atomId: number, size: number, stem = false): number {
+  private bestRingAngle(atomId: number, size: number, stem = false, usable?: (angle: number) => boolean): number {
     const pos = this.positions.get(atomId)!;
     const existing = this.molecule
       .getConnectedAtoms(atomId)
@@ -1719,6 +1722,7 @@ export class Editor {
     let bestScore = Infinity;
     for (let k = 0; k < 180; k++) {
       const theta = preferred + (k * 2 * Math.PI) / 180;
+      if (usable && !usable(theta)) continue;
       // The new bonds at the atom: the ring's two bonds, or the one bond to a hanging ring.
       const edges = stem ? [theta] : [theta - half, theta + half];
       let score = 0;
@@ -1984,6 +1988,18 @@ export class Editor {
       px = -px;
       py = -py;
     }
+    const plan = this.ringBeside(bond, a, b, size, px, py);
+    // On a cage it may land on atoms that bend it or that it would tie to each other: then take the other side of
+    // the bond if it fits there. A gap between fused rings is still closed, though, even if that bends the ring.
+    if (this.ringFits(plan) || (left !== right && this.newTies(plan).length === 0)) return plan;
+    const other = this.ringBeside(bond, a, b, size, -px, -py);
+    return this.fitsBetter(other, plan) ? other : plan;
+  }
+
+  /** Ring that shares the bond between `a` and `b`, on its side (px, py). */
+  private ringBeside(bond: Bond, a: Point2D, b: Point2D, size: number, px: number, py: number): RingPlan {
+    const mid = new Point2D((a.x + b.x) / 2, (a.y + b.y) / 2);
+    const length = Math.max(a.distanceTo(b), 1e-9);
     // The ring is as large as the shared bond is long, so it stays regular on a bond that is not of standard length.
     const apothem = length / (2 * Math.tan(Math.PI / size));
     const centre = new Point2D(mid.x + px * apothem, mid.y + py * apothem);
@@ -1995,12 +2011,16 @@ export class Editor {
     return this.fitRing({ vertices, shared: new Map([[0, bond.atomId1], [onB, bond.atomId2]]) });
   }
 
+  /** The small rings (up to 8 atoms) of the structure. */
+  private drawnRings(): number[][] {
+    return smallRings(new Map(this.molecule.getAtoms().map((a) => [a.id, this.molecule.getConnectedAtoms(a.id).map((n) => n.id)])));
+  }
+
   /** Whether a drawn ring (up to 8 atoms) with this bond lies on the side (px, py) of its middle, and on the other side. */
   private ringSides(bond: Bond, middle: Point2D, px: number, py: number): [boolean, boolean] {
     const sides: [boolean, boolean] = [false, false];
     if (!this.isRingBond(bond.atomId1, bond.atomId2)) return sides;
-    const adjacency = new Map(this.molecule.getAtoms().map((a) => [a.id, this.molecule.getConnectedAtoms(a.id).map((n) => n.id)]));
-    for (const ring of smallRings(adjacency)) {
+    for (const ring of this.drawnRings()) {
       const k = ring.indexOf(bond.atomId1);
       if (k < 0 || ![ring[(k + 1) % ring.length], ring[(k + ring.length - 1) % ring.length]].includes(bond.atomId2)) continue;
       const centre = this.pieceCentre(ring);
@@ -2022,7 +2042,57 @@ export class Editor {
   ): RingPlan {
     const atomPos = this.positions.get(atomId)!;
     const stem = this.ringNeedsStem(atomId, ringKind);
-    const theta = angle ?? this.bestRingAngle(atomId, size, stem);
+    const planAt = (theta: number) => this.ringTurnedTo(atomId, atomPos, size, stem, theta);
+    if (angle !== undefined) return planAt(angle);
+    const plan = planAt(this.bestRingAngle(atomId, size, stem));
+    if (this.ringFits(plan)) return plan;
+    // It landed on atoms that bend it or that it would tie to each other: turn it to the best direction where it fits.
+    const turned = planAt(this.bestRingAngle(atomId, size, stem, (theta) => this.ringFits(planAt(theta))));
+    return this.fitsBetter(turned, plan) ? turned : plan;
+  }
+
+  /** Whether a new ring keeps its shape, adds an atom and leaves the atoms it lands on as they are bonded. */
+  private ringFits(plan: RingPlan): boolean {
+    return plan.shared.size < plan.vertices.length && ringBend(plan.vertices) <= MAX_RING_BEND && this.newTies(plan).length === 0;
+  }
+
+  /**
+   * Whether a ring fits and is better than one that does not: it crosses no more bonds, or the other one would put
+   * a bond across a ring of the structure.
+   */
+  private fitsBetter(plan: RingPlan, than: RingPlan): boolean {
+    if (!this.ringFits(plan)) return false;
+    if (this.ringCrossings(plan) <= this.ringCrossings(than)) return true;
+    const ties = this.newTies(than);
+    return ties.length > 0 && this.drawnRings().some((ring) => ties.some((tie) => tie.every((id) => ring.includes(id))));
+  }
+
+  /** How many times the sides of a new ring cross the bonds already drawn. */
+  private ringCrossings({ vertices, shared }: RingPlan): number {
+    let count = 0;
+    vertices.forEach((v, i) => {
+      const j = (i + 1) % vertices.length;
+      for (const bond of this.molecule.getBonds()) {
+        const ends = [bond.atomId1, bond.atomId2];
+        if ([shared.get(i), shared.get(j)].some((id) => id !== undefined && ends.includes(id))) continue;
+        const [a, b] = ends.map((id) => this.positions.get(id)!);
+        if (segmentsCross(v, vertices[j], a, b)) count++;
+      }
+    });
+    return count;
+  }
+
+  /** Pairs of atoms of the structure that a new ring would tie to each other by a bond, unless that bond is all it adds. */
+  private newTies({ vertices, shared }: RingPlan): Array<[number, number]> {
+    if (shared.size === vertices.length) return [];
+    return [...shared].flatMap(([i, id]): Array<[number, number]> => {
+      const next = shared.get((i + 1) % vertices.length);
+      return next === undefined || this.molecule.getBond(id, next) ? [] : [[id, next]];
+    });
+  }
+
+  /** Ring at an atom (see ringAtAtom) turned to a direction. */
+  private ringTurnedTo(atomId: number, atomPos: Point2D, size: number, stem: boolean, theta: number): RingPlan {
     const u = new Point2D(Math.cos(theta), Math.sin(theta));
     const first = stem ? new Point2D(atomPos.x + this.bondLength * u.x, atomPos.y + this.bondLength * u.y) : atomPos;
     const centre = ringCentreFromAnchor(size, first, new Point2D(first.x + u.x, first.y + u.y), this.bondLength);
